@@ -13,11 +13,13 @@
  *     rethrown immediately — retrying them would just waste time.
  *     A server-provided Retry-After / retryDelay is honored (capped).
  *
- *  2. A text-model fallback chain (see GEMINI_TEXT_MODEL_CHAIN in
- *     aiEngine.ts): if one model stays overloaded after its retries —
- *     or does not exist (404) — the next Gemini text model is tried.
- *     The story is still 100% Gemini-generated; there is deliberately
- *     NO local content fallback (that was the v1.1.2 garbage-video bug).
+ *  2. A text-model fallback chain (v1.1.7: DISCOVERED per key via
+ *     ListModels — see getTextModelChain in geminiModels.ts; the
+ *     v1.1.6 static chain was retired by Google for new keys): if one
+ *     model stays overloaded after its retries — or does not exist
+ *     (404) — the next Gemini text model is tried. The story is still
+ *     100% Gemini-generated; there is deliberately NO local content
+ *     fallback (that was the v1.1.2 garbage-video bug).
  *
  * Every failed attempt is logged via the v1.1.5 [provider-error]
  * machinery; the terminal failure is left for the caller to log/throw

@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { promisify } from 'node:util';
 import {
+  describeProviderError,
   logProviderError,
   upstreamReasonShort,
 } from './providerErrors.ts';
@@ -12,6 +13,10 @@ import {
   isTransientGeminiError,
   withGeminiRetry,
 } from './geminiResilience.ts';
+import {
+  getTextModelChain,
+  getTtsModelChain,
+} from './geminiModels.ts';
 import {
   BUILTIN_VOICES,
   getCustomVoiceDecryptedAudio,
@@ -25,6 +30,11 @@ function createGeminiClient() {
   if (!apiKey) return null;
   return new GoogleGenAI({
     apiKey,
+    // v1beta everywhere (v1.1.7): the current models live on v1beta —
+    // on the default v1 the generation calls 404'd ("models/... is
+    // not found for API version v1"). The key-validation call that
+    // always worked was already on v1beta; now every client matches.
+    apiVersion: 'v1beta',
     httpOptions: {
       headers: {
         'User-Agent': 'aistudio-build',
@@ -63,22 +73,62 @@ export function resetGeminiClients(): void {
 }
 
 /**
- * Text-generation model fallback chain (v1.1.6).
+ * Text-generation models are DISCOVERED, not hardcoded (v1.1.7).
  *
- * The primary model is the codebase's configured constant. When it
- * stays overloaded (persistent 503 UNAVAILABLE — retries alone do not
- * help, the owner's key check via the models list still passes) or
- * does not exist (404), generation moves on quickly to the next REAL
- * Gemini API model: the current Flash class first, then the stable
- * high-availability Flash models. The story is still generated ONLY
- * by Gemini — this is a MODEL fallback, never a content fallback.
+ * The v1.1.6 static chain (gemini-4-hydrogen → gemini-3-flash-preview
+ * → gemini-2.5-flash → gemini-2.0-flash) failed end-to-end on the
+ * owner's newly issued key: the primary was overloaded (503), the
+ * preview model 404'd on API version v1, and Google has retired the
+ * 2.5/2.0 Flash models for new users — its own 404 messages named the
+ * successors (gemini-3.5-flash-lite / gemini-3.8-flash). So the chain
+ * is now built per key by `getTextModelChain()` in geminiModels.ts:
+ * ListModels on v1beta → preferred successors that actually exist for
+ * this account → any other available flash-class model. The story is
+ * still generated ONLY by Gemini — a MODEL fallback, never content.
  */
-const GEMINI_TEXT_MODEL_CHAIN = [
-  'gemini-4-hydrogen',
-  'gemini-3-flash-preview',
-  'gemini-2.5-flash',
-  'gemini-2.0-flash',
-] as const;
+
+/**
+ * Run one generateContent-style request against the discovered text
+ * model chain, in order, until a model answers. Used by the auxiliary
+ * vision/text paths (face lock, identity verify, voice profile,
+ * transcription, prompt translation) that used to hardcode a single
+ * model name. Key/permission failures abort the chain immediately
+ * (identical for every model); 404/overload failures move to the next
+ * model. Intermediate failures are logged via [provider-error]; the
+ * terminal failure is rethrown unlogged so the caller's own catch
+ * logs/handles it exactly once (same convention as withGeminiRetry).
+ * Callers must have already established that `ai` is non-null.
+ */
+async function generateWithTextModelChain<T>(
+  scope: string,
+  makeRequest: (model: string) => Promise<T>,
+  chainOverride?: readonly string[],
+): Promise<T> {
+  const chain = chainOverride ?? (await getTextModelChain());
+  let lastErr: unknown;
+  for (let i = 0; i < chain.length; i++) {
+    const model = chain[i];
+    try {
+      return await makeRequest(model);
+    } catch (err) {
+      lastErr = err;
+      const info = describeProviderError(err);
+      if (
+        info.code === 'API_KEY_INVALID' ||
+        info.code === 'PERMISSION_DENIED' ||
+        info.status === 401 ||
+        i === chain.length - 1
+      ) {
+        throw err;
+      }
+      logProviderError(`${scope} (${model})`, err);
+      console.log(
+        `[gemini] ${scope}: model ${model} failed — trying the next model in the chain`,
+      );
+    }
+  }
+  throw lastErr;
+}
 
 export interface FaceLockProfile {
   identityHash: string;
@@ -130,62 +180,67 @@ export async function analyzeFaceLockProfile(
   let landmarks = defaultLandmarks;
 
   if (ai) {
+    const client = ai;
     try {
-      const visionResp = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: {
-          parts: [
-            {
-              inlineData: {
-                mimeType: mimeType || 'image/jpeg',
-                data: imageBuffer.toString('base64'),
-              },
+      const visionResp = await generateWithTextModelChain(
+        'gemini face-lock vision analysis',
+        (model) =>
+          client.models.generateContent({
+            model,
+            contents: {
+              parts: [
+                {
+                  inlineData: {
+                    mimeType: mimeType || 'image/jpeg',
+                    data: imageBuffer.toString('base64'),
+                  },
+                },
+                {
+                  text:
+                    'Analyze this portrait for strict Face ID Lock and lip-sync animation. ' +
+                    'Return normalized coordinates (0.0 to 1.0 relative to image width/height) for the main face bounding box, leftEye, rightEye, noseTip, mouthCenter, mouthWidth, approximate skinToneHex, and a concise Arabic description of hair/face features so identity never drifts.',
+                },
+              ],
             },
-            {
-              text:
-                'Analyze this portrait for strict Face ID Lock and lip-sync animation. ' +
-                'Return normalized coordinates (0.0 to 1.0 relative to image width/height) for the main face bounding box, leftEye, rightEye, noseTip, mouthCenter, mouthWidth, approximate skinToneHex, and a concise Arabic description of hair/face features so identity never drifts.',
-            },
-          ],
-        },
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              faceDescription: { type: Type.STRING },
-              skinToneHex: { type: Type.STRING },
-              faceBox: {
+            config: {
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+              responseMimeType: 'application/json',
+              responseSchema: {
                 type: Type.OBJECT,
                 properties: {
-                  x: { type: Type.NUMBER },
-                  y: { type: Type.NUMBER },
-                  w: { type: Type.NUMBER },
-                  h: { type: Type.NUMBER },
+                  faceDescription: { type: Type.STRING },
+                  skinToneHex: { type: Type.STRING },
+                  faceBox: {
+                    type: Type.OBJECT,
+                    properties: {
+                      x: { type: Type.NUMBER },
+                      y: { type: Type.NUMBER },
+                      w: { type: Type.NUMBER },
+                      h: { type: Type.NUMBER },
+                    },
+                  },
+                  leftEye: {
+                    type: Type.OBJECT,
+                    properties: { x: { type: Type.NUMBER }, y: { type: Type.NUMBER } },
+                  },
+                  rightEye: {
+                    type: Type.OBJECT,
+                    properties: { x: { type: Type.NUMBER }, y: { type: Type.NUMBER } },
+                  },
+                  noseTip: {
+                    type: Type.OBJECT,
+                    properties: { x: { type: Type.NUMBER }, y: { type: Type.NUMBER } },
+                  },
+                  mouthCenter: {
+                    type: Type.OBJECT,
+                    properties: { x: { type: Type.NUMBER }, y: { type: Type.NUMBER } },
+                  },
+                  mouthWidth: { type: Type.NUMBER },
                 },
               },
-              leftEye: {
-                type: Type.OBJECT,
-                properties: { x: { type: Type.NUMBER }, y: { type: Type.NUMBER } },
-              },
-              rightEye: {
-                type: Type.OBJECT,
-                properties: { x: { type: Type.NUMBER }, y: { type: Type.NUMBER } },
-              },
-              noseTip: {
-                type: Type.OBJECT,
-                properties: { x: { type: Type.NUMBER }, y: { type: Type.NUMBER } },
-              },
-              mouthCenter: {
-                type: Type.OBJECT,
-                properties: { x: { type: Type.NUMBER }, y: { type: Type.NUMBER } },
-              },
-              mouthWidth: { type: Type.NUMBER },
             },
-          },
-        },
-      });
+          }),
+      );
 
       const parsed = JSON.parse(visionResp.text || '{}');
       if (parsed.faceDescription) faceDescription = parsed.faceDescription;
@@ -261,31 +316,36 @@ export async function verifyFaceIdentityConsistency(
       reason: 'تعذر التحقق البصري، تم الإبقاء على الصورة الأصلية المقفولة',
     };
   }
+  const client = ai;
   try {
-    const resp = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: {
-        parts: [
-          { inlineData: { mimeType, data: referenceBuffer.toString('base64') } },
-          { inlineData: { mimeType, data: candidateBuffer.toString('base64') } },
-          {
-            text: 'Compare the person in image 1 (locked reference) and image 2. Are they the exact same person with identical face shape, skin tone, hair, and features? Return JSON { matched: boolean, score: number (0 to 1), reason: string in Arabic }.',
+    const resp = await generateWithTextModelChain(
+      'gemini face-identity verification',
+      (model) =>
+        client.models.generateContent({
+          model,
+          contents: {
+            parts: [
+              { inlineData: { mimeType, data: referenceBuffer.toString('base64') } },
+              { inlineData: { mimeType, data: candidateBuffer.toString('base64') } },
+              {
+                text: 'Compare the person in image 1 (locked reference) and image 2. Are they the exact same person with identical face shape, skin tone, hair, and features? Return JSON { matched: boolean, score: number (0 to 1), reason: string in Arabic }.',
+              },
+            ],
           },
-        ],
-      },
-      config: {
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            matched: { type: Type.BOOLEAN },
-            score: { type: Type.NUMBER },
-            reason: { type: Type.STRING },
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                matched: { type: Type.BOOLEAN },
+                score: { type: Type.NUMBER },
+                reason: { type: Type.STRING },
+              },
+            },
           },
-        },
-      },
-    });
+        }),
+    );
     const parsed = JSON.parse(resp.text || '{}');
     return {
       matched: Boolean(parsed.matched) && (parsed.score ?? 0) >= 0.88,
@@ -314,23 +374,35 @@ export async function transcribeEgyptianArabic(
   if (!ai) {
     throw new Error('خدمة النسخ الصوتي غير مهيأة حالياً.');
   }
+  const client = ai;
   try {
-    const resp = await ai.models.generateContent({
-      model: 'gemini-3.5-transcribe',
-      contents: {
-        parts: [
-          {
-            inlineData: {
-              mimeType: mimeType || 'audio/webm',
-              data: audioBuffer.toString('base64'),
-            },
+    // Dedicated transcribe model first, then the discovered text chain
+    // (v1.1.7) — a retired/renamed transcribe model must not kill STT.
+    const transcribeChain = [
+      'gemini-3.5-transcribe',
+      ...(await getTextModelChain()),
+    ].filter((m, i, arr) => arr.indexOf(m) === i);
+    const resp = await generateWithTextModelChain(
+      'gemini transcription',
+      (model) =>
+        client.models.generateContent({
+          model,
+          contents: {
+            parts: [
+              {
+                inlineData: {
+                  mimeType: mimeType || 'audio/webm',
+                  data: audioBuffer.toString('base64'),
+                },
+              },
+              {
+                text: 'انسخ هذا الكلام الصوتي إلى نص عربي باللهجة المصرية الشعبية بدقة عالية وبدون أي كلمات إنجليزية.',
+              },
+            ],
           },
-          {
-            text: 'انسخ هذا الكلام الصوتي إلى نص عربي باللهجة المصرية الشعبية بدقة عالية وبدون أي كلمات إنجليزية.',
-          },
-        ],
-      },
-    });
+        }),
+      transcribeChain,
+    );
     return (resp.text || '').trim();
   } catch (err) {
     const info = logProviderError('gemini transcription', err);
@@ -374,38 +446,43 @@ export async function analyzeUploadedVoiceProfile(params: {
     };
   }
 
+  const client = ai;
   try {
-    const resp = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: {
-        parts: [
-          {
-            inlineData: {
-              mimeType: params.mimeType || 'audio/wav',
-              data: params.audioBuffer.toString('base64'),
+    const resp = await generateWithTextModelChain(
+      'gemini voice-profile analysis',
+      (model) =>
+        client.models.generateContent({
+          model,
+          contents: {
+            parts: [
+              {
+                inlineData: {
+                  mimeType: params.mimeType || 'audio/wav',
+                  data: params.audioBuffer.toString('base64'),
+                },
+              },
+              {
+                text:
+                  'Listen to this 10-30s voice sample and create a Voice Cloning profile for Egyptian Arabic TTS. ' +
+                  'Pick the closest base persona from [Puck, Charon, Kore, Fenrir, Zephyr], estimate pitchFactor (0.78 to 1.32), write a detailed English voice-design styleDescription capturing timbre, speed, breathiness, age, and emotion, and write short Arabic timbreNotes.',
+              },
+            ],
+          },
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                prebuiltVoice: { type: Type.STRING },
+                pitchFactor: { type: Type.NUMBER },
+                styleDescription: { type: Type.STRING },
+                timbreNotes: { type: Type.STRING },
+              },
             },
           },
-          {
-            text:
-              'Listen to this 10-30s voice sample and create a Voice Cloning profile for Egyptian Arabic TTS. ' +
-              'Pick the closest base persona from [Puck, Charon, Kore, Fenrir, Zephyr], estimate pitchFactor (0.78 to 1.32), write a detailed English voice-design styleDescription capturing timbre, speed, breathiness, age, and emotion, and write short Arabic timbreNotes.',
-          },
-        ],
-      },
-      config: {
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            prebuiltVoice: { type: Type.STRING },
-            pitchFactor: { type: Type.NUMBER },
-            styleDescription: { type: Type.STRING },
-            timbreNotes: { type: Type.STRING },
-          },
-        },
-      },
-    });
+        }),
+    );
     const parsed = JSON.parse(resp.text || '{}');
     const validVoices = ['Puck', 'Charon', 'Kore', 'Fenrir', 'Zephyr'] as const;
     const prebuiltVoice = validVoices.includes(parsed.prebuiltVoice)
@@ -560,19 +637,23 @@ ${params.storyText}
 - visualPrompt: وصف تفصيلي فريد للمشهد البصري بالعربية لو كان broll (أو تعبير وجه الراوي لو كان narrator)
 - durationSec: رقم من 7 إلى 10.`;
 
-  // v1.1.6: retry + model fallback chain. A single model can stay
-  // overloaded (persistent 503) while the key itself is fine, so each
-  // model gets only a couple of quick transient retries and then the
-  // next model in GEMINI_TEXT_MODEL_CHAIN is tried. Key/permission
-  // failures are identical for every model and fail fast. The final
-  // error keeps the sanitized upstream reason (v1.1.5 rule).
+  // v1.1.6 resilience semantics, v1.1.7 discovered chain: the models
+  // tried here are the ones ListModels (v1beta) says THIS key can use
+  // (see geminiModels.ts) — never a hardcoded list Google may have
+  // retired for new accounts. A single model can stay overloaded
+  // (persistent 503) while the key itself is fine, so each model gets
+  // only a couple of quick transient retries and then the next model
+  // is tried. Key/permission failures are identical for every model
+  // and fail fast. The final error keeps the sanitized upstream
+  // reason (v1.1.5 rule).
   const client = ai;
+  const modelChain = await getTextModelChain();
   let parsed: unknown = undefined;
   let generated = false;
   let lastReason = '';
   let lastWasTransient = false;
 
-  for (const model of GEMINI_TEXT_MODEL_CHAIN) {
+  for (const model of modelChain) {
     try {
       const resp = await withGeminiRetry(
         `gemini scene-generation (${model})`,
@@ -581,9 +662,9 @@ ${params.storyText}
             model,
             contents: prompt,
             config: {
-              // thinkingLevel exists on the primary + Gemini 3 models;
-              // the stable 2.5/2.0 fallbacks reject it, so it is only
-              // sent where supported.
+              // thinkingLevel exists on gemini-4-hydrogen + the
+              // Gemini 3.x models; older fallbacks reject it, so it
+              // is only sent where supported.
               ...(model === 'gemini-4-hydrogen' || model.startsWith('gemini-3-')
                 ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
                 : {}),
@@ -664,9 +745,11 @@ ${params.storyText}
 
 /**
  * Generates Egyptian Arabic speech WAV with automatic Free-Tier Fallback Chain:
- * 1) Gemini TTS models (3.8 Flash TTS, 3.8 Flash Lite TTS, then the real
- *    Gemini 2.5 Flash/Pro Preview TTS) — each with quick transient
- *    retries, skipping missing/overloaded models fast (v1.1.6)
+ * 1) Gemini TTS models DISCOVERED for this key via ListModels (v1.1.7;
+ *    names containing "tts", 3.8-flash-tts class first) — each with
+ *    quick transient retries, skipping missing/overloaded models fast.
+ *    The v1.1.6 static tail (Gemini 2.5 Flash/Pro Preview TTS) was
+ *    dropped: those models are retired for newly issued keys.
  * 2) Optional ElevenLabs Free Tier (if ELEVENLABS_API_KEY is configured)
  * 3) Expressive local WAV formant synthesizer fallback (never fails)
  */
@@ -729,19 +812,15 @@ export async function synthesizeEgyptianSpeechWav(params: {
   // by the caller when every real TTS provider failed (v1.1.5).
   let lastErrorReason: string | undefined;
 
-  // Attempts 1-4: Gemini TTS models with quick transient retries and
-  // model fallback (v1.1.6). The two codename models come first, then
-  // the real Gemini 2.5 TTS models — so a model that is missing (404)
-  // or persistently overloaded (503) is skipped fast instead of
-  // killing the scene's narration.
+  // Attempt 1: Gemini TTS models with quick transient retries and
+  // model fallback. The chain comes from ListModels discovery for
+  // THIS key (v1.1.7, getTtsModelChain) — so a model that is missing
+  // (404) or persistently overloaded (503) is skipped fast instead of
+  // killing the scene's narration, and models Google retired for new
+  // accounts are never attempted at all.
   if (ttsAi) {
     const ttsClient = ttsAi;
-    const models = [
-      'gemini-3.8-flash-tts',
-      'gemini-3.8-flash-lite-tts',
-      'gemini-2.5-flash-preview-tts',
-      'gemini-2.5-pro-preview-tts',
-    ] as const;
+    const models = await getTtsModelChain();
     for (const modelName of models) {
       try {
         const spokenText =
@@ -884,12 +963,17 @@ export async function generateBRollVisualImage(params: {
 
   let englishPrompt = params.prompt;
   if (ai) {
+    const client = ai;
     try {
-      const tr = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: `Translate this Arabic cinematic scene visual prompt into a vivid 15-word English photography prompt (genre: ${params.genre}), photorealistic dramatic lighting, no text in image: "${params.prompt}"`,
-        config: { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } },
-      });
+      const tr = await generateWithTextModelChain(
+        'gemini b-roll prompt translation',
+        (model) =>
+          client.models.generateContent({
+            model,
+            contents: `Translate this Arabic cinematic scene visual prompt into a vivid 15-word English photography prompt (genre: ${params.genre}), photorealistic dramatic lighting, no text in image: "${params.prompt}"`,
+            config: { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } },
+          }),
+      );
       if (tr.text?.trim()) {
         englishPrompt = tr.text.trim();
       }
