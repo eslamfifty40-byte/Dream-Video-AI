@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import {
@@ -112,6 +113,72 @@ async function probeFinalVideo(
     };
   } catch {
     return { durationSec: null, hasAudio: false };
+  }
+}
+
+/** ffprobe check for a real VIDEO stream + duration (animator results). */
+async function probeVideoStream(
+  filePath: string,
+): Promise<{ durationSec: number | null; hasVideo: boolean }> {
+  try {
+    const { stdout } = await execFileAsync('ffprobe', [
+      '-v',
+      'error',
+      '-show_entries',
+      'format=duration:stream=codec_type',
+      '-of',
+      'json',
+      filePath,
+    ]);
+    const parsed = JSON.parse(stdout) as {
+      format?: { duration?: string };
+      streams?: Array<{ codec_type?: string }>;
+    };
+    const dur = parseFloat(parsed.format?.duration || '');
+    return {
+      durationSec: Number.isFinite(dur) && dur > 0 ? dur : null,
+      hasVideo: (parsed.streams || []).some((s) => s.codec_type === 'video'),
+    };
+  } catch {
+    return { durationSec: null, hasVideo: false };
+  }
+}
+
+/**
+ * Animator acceptance hardening (v1.2.6): a downloaded "video" buffer is
+ * accepted ONLY if ffprobe proves it is a real video (a video stream is
+ * present AND the duration is at least 1s). A previous Space answered
+ * HTTP 200 with an HTML page that passed the old >10 KB size check and
+ * was nearly shipped as the narrator clip — size alone is not proof.
+ * Returns the buffer when verified, null (logged) otherwise so the
+ * animator chain moves on to the next provider.
+ */
+async function acceptAnimatorBuffer(
+  buf: Buffer,
+  label: string,
+): Promise<Buffer | null> {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dva-anim-'));
+  const tmpPath = path.join(tmpDir, 'candidate.mp4');
+  try {
+    fs.writeFileSync(tmpPath, buf);
+    const probe = await probeVideoStream(tmpPath);
+    if (probe.hasVideo && probe.durationSec !== null && probe.durationSec >= 1) {
+      return buf;
+    }
+    console.error(
+      `[animator] ${label} result rejected by ffprobe verification ` +
+        `(hasVideo=${probe.hasVideo}, durationSec=${probe.durationSec}) — continuing the chain`,
+    );
+    return null;
+  } catch (err) {
+    logProviderError(`animator result verification (${label})`, err);
+    return null;
+  } finally {
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch {
+      // Ignore temp cleanup errors
+    }
   }
 }
 
@@ -479,8 +546,16 @@ async function generateMoodBackgroundMusic(
 /**
  * FREE talking-head animation through public Hugging Face Spaces.
  *
- * Three free Gradio Spaces are tried in order:
- *  0) akin23/SadTalker-API — purpose-built SadTalker API Space, Gradio
+ * Four free Gradio Spaces are tried in order:
+ *  0) pragnakalp/Wav2lip-ZeroGPU — Wav2Lip lip-sync Space, Gradio
+ *     4.29.0, protocol PROVEN live end-to-end 2026-12-03 (real job:
+ *     upload -> queue/join -> queue/data SSE -> .url download returned
+ *     a real h264 720x1280 video). Endpoint fn_index 0 ("run_infrence")
+ *     takes exactly [image, audio] and returns one video FileData.
+ *     PRIMARY animator since v1.2.6 — every SadTalker Space below has
+ *     failed server-side or refuses its result downloads.
+ *     https://huggingface.co/spaces/pragnakalp/Wav2lip-ZeroGPU
+ *  1) akin23/SadTalker-API — purpose-built SadTalker API Space, Gradio
  *     5.25.2, verified live against the HF API and its own
  *     /gradio_api/info on 2026-12-03 (runtime RUNNING). Named endpoint
  *     /predict takes exactly [source_image, driven_audio] and returns
@@ -489,7 +564,7 @@ async function generateMoodBackgroundMusic(
  *     /gradio_api/queue/data (SSE). This is the PRIMARY animator since
  *     v1.2.3 — the two older Spaces below now fail server-side.
  *     https://huggingface.co/spaces/akin23/SadTalker-API
- *  1) kevinwang676/SadTalker — classic SadTalker (head, eyes and lips move
+ *  2) kevinwang676/SadTalker — classic SadTalker (head, eyes and lips move
  *     together), Gradio 3.37. The queue API (/queue/join) is gone on
  *     current HF hosting (404 on both prefixes, probed 2026-12-03), so
  *     after the /upload calls it uses the synchronous predict endpoint:
@@ -500,7 +575,7 @@ async function generateMoodBackgroundMusic(
  *     resolution 256, pose_style 0] -> [generated video].
  *     https://huggingface.co/spaces/kevinwang676/SadTalker
  *     (The official vinthony/SadTalker Space was in an error state.)
- *  2) fffiloni/EchoMimic — audio-driven portrait animation, now running
+ *  3) fffiloni/EchoMimic — audio-driven portrait animation, now running
  *     Gradio 6: the old /gradio_api/queue/* API is gone (404), so it uses
  *     the call protocol — POST /gradio_api/call/v2/generate_video ->
  *     event_id, then GET /gradio_api/call/generate_video/<event_id> as
@@ -639,7 +714,160 @@ async function hfReadQueueStream(
 }
 
 /**
- * PRIMARY free animator (v1.2.3, call protocol since v1.2.4):
+ * PRIMARY free animator (v1.2.6): pragnakalp/Wav2lip-ZeroGPU —
+ * Wav2Lip lip-sync on Gradio 4.29.0. Protocol PROVEN live end-to-end
+ * from the production host on 2026-12-03 with a real job: upload ->
+ * queue/join -> queue/data SSE -> the completed FileData's .url
+ * downloaded as HTTP 200 with a real h264 720x1280 video (460,269
+ * bytes, 12.2s for a 12s clip; server-side job time ~47s).
+ *  - Upload: POST {base}/upload (NO /gradio_api prefix on Gradio 4),
+ *    one file per call, multipart field "files" (shared hfUploadFile
+ *    with an empty apiPrefix).
+ *  - Join: POST {base}/queue/join {"data":[imgRef, audioRef],
+ *    "fn_index":0} -> {event_id}. Endpoint fn_index 0 is named
+ *    "run_infrence" and takes exactly [image, audio].
+ *  - Stream: GET {base}/queue/data?session_hash=<event_id> (SSE, read
+ *    by the shared hfReadQueueStream) until process_completed.
+ *  - Result: data[0] is the video FileData -> download via its .url
+ *    first (proven), then {base}/gradio_api/file=<path>, then
+ *    {base}/file/<path>.
+ */
+async function hfWav2LipAnimate(params: {
+  token: string;
+  imageBuffer: Buffer;
+  audioBuffer: Buffer;
+  deadline: number;
+}): Promise<Buffer | null> {
+  const base = 'https://pragnakalp-wav2lip-zerogpu.hf.space';
+  const remain = () => Math.max(1000, params.deadline - Date.now());
+  const startedAt = Date.now();
+
+  const imgPath = await hfUploadFile(
+    base,
+    '',
+    params.token,
+    params.imageBuffer,
+    'narrator.png',
+    'image/png',
+    Math.min(20000, remain()),
+  );
+  if (!imgPath) return null;
+  const audioPath = await hfUploadFile(
+    base,
+    '',
+    params.token,
+    params.audioBuffer,
+    'speech.wav',
+    'audio/wav',
+    Math.min(20000, remain()),
+  );
+  if (!audioPath) return null;
+
+  const fileData = (p: string, orig: string, mime: string) => ({
+    path: p,
+    orig_name: orig,
+    mime_type: mime,
+    meta: { _type: 'gradio.FileData' },
+  });
+  const joinRes = await fetch(`${base}/queue/join`, {
+    method: 'POST',
+    headers: {
+      ...hfAuthHeaders(params.token),
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      data: [
+        fileData(imgPath, 'narrator.png', 'image/png'),
+        fileData(audioPath, 'speech.wav', 'audio/wav'),
+      ],
+      fn_index: 0,
+    }),
+    signal: AbortSignal.timeout(Math.min(20000, remain())),
+  });
+  if (!joinRes.ok) {
+    const errBody = await joinRes.text().catch(() => '');
+    logProviderError(
+      'hf wav2lip queue/join',
+      new Error(`HTTP ${joinRes.status} body: ${errBody.slice(0, 300)}`),
+    );
+    return null;
+  }
+  const joinJson = (await joinRes.json()) as { event_id?: string };
+  if (!joinJson.event_id) {
+    logProviderError(
+      'hf wav2lip queue/join',
+      new Error('join response carried no event_id'),
+    );
+    return null;
+  }
+  console.log('[animator] wav2lip join via /queue/join');
+
+  const streamRes = await fetch(
+    `${base}/queue/data?session_hash=${encodeURIComponent(joinJson.event_id)}`,
+    {
+      headers: hfAuthHeaders(params.token),
+      signal: AbortSignal.timeout(remain()),
+    },
+  );
+  if (!streamRes.ok) {
+    const errBody = await streamRes.text().catch(() => '');
+    logProviderError(
+      'hf wav2lip queue/data stream',
+      new Error(`HTTP ${streamRes.status} body: ${errBody.slice(0, 300)}`),
+    );
+    return null;
+  }
+  const data = await hfReadQueueStream(streamRes, params.deadline, 'wav2lip');
+  const out = data?.[0] as { path?: string; url?: string } | undefined;
+  if (!out) return null;
+  // Download routes, tried in order: the payload .url is PROVEN live
+  // (200, real video bytes); the two file routes are fallbacks.
+  const cleanPath = out.path?.replace(/^\//, '');
+  const candidates: { route: string; url: string }[] = [];
+  if (out.url) candidates.push({ route: 'payload-url', url: out.url });
+  if (cleanPath)
+    candidates.push({
+      route: '/gradio_api/file=<path>',
+      url: `${base}/gradio_api/file=${cleanPath}`,
+    });
+  if (cleanPath)
+    candidates.push({
+      route: '/file/<path>',
+      url: `${base}/file/${cleanPath}`,
+    });
+  if (!candidates.length) return null;
+  for (const cand of candidates) {
+    const videoRes = await fetch(cand.url, {
+      headers: hfAuthHeaders(params.token),
+      signal: AbortSignal.timeout(Math.min(60000, remain())),
+    });
+    if (!videoRes.ok) {
+      const errBody = await videoRes.text().catch(() => '');
+      logProviderError(
+        `hf wav2lip result download (${cand.route})`,
+        new Error(`HTTP ${videoRes.status} body: ${errBody.slice(0, 300)}`),
+      );
+      continue;
+    }
+    const buf = Buffer.from(await videoRes.arrayBuffer());
+    if (buf.length <= 10000) {
+      logProviderError(
+        `hf wav2lip result download (${cand.route})`,
+        new Error(`suspiciously small result: ${buf.length} bytes`),
+      );
+      continue;
+    }
+    console.log(`[animator] wav2lip download via ${cand.route}`);
+    console.log(
+      `[animator] wav2lip ok in ${Math.round((Date.now() - startedAt) / 1000)}s`,
+    );
+    return buf;
+  }
+  return null;
+}
+
+/**
+ * Free animator (v1.2.3, call protocol since v1.2.4):
  * akin23/SadTalker-API — a maintained, purpose-built SadTalker API
  * Space on Gradio 5.25.2. Its named endpoint /predict takes exactly
  * two FileData params in order (source_image, driven_audio) and
@@ -1103,6 +1331,23 @@ export async function animateNarratorWithFreeHfSpaces(params: {
   targetDur: number;
 }): Promise<{ videoBuffer: Buffer; tag: string } | null> {
   const perSpaceMs = hfAnimatorTimeoutMs();
+  // Every downloaded candidate is ffprobe-verified (real video stream,
+  // duration >= 1s) before acceptance — see acceptAnimatorBuffer.
+  try {
+    const lip = await hfWav2LipAnimate({
+      token: params.token,
+      imageBuffer: params.imageBuffer,
+      audioBuffer: params.audioBuffer,
+      deadline: Date.now() + perSpaceMs,
+    });
+    if (lip) {
+      const verified = await acceptAnimatorBuffer(lip, 'wav2lip');
+      if (verified) return { videoBuffer: verified, tag: 'hf-wav2lip-free' };
+    }
+  } catch (err) {
+    // Try the next free Space — failure logged for diagnosis.
+    logProviderError('hf wav2lip space', err);
+  }
   try {
     const api = await hfSadTalkerApiAnimate({
       token: params.token,
@@ -1110,7 +1355,10 @@ export async function animateNarratorWithFreeHfSpaces(params: {
       audioBuffer: params.audioBuffer,
       deadline: Date.now() + perSpaceMs,
     });
-    if (api) return { videoBuffer: api, tag: 'hf-sadtalker-api-free' };
+    if (api) {
+      const verified = await acceptAnimatorBuffer(api, 'sadtalker-api');
+      if (verified) return { videoBuffer: verified, tag: 'hf-sadtalker-api-free' };
+    }
   } catch (err) {
     // Try the next free Space — failure logged for diagnosis.
     logProviderError('hf sadtalker-api space', err);
@@ -1122,7 +1370,10 @@ export async function animateNarratorWithFreeHfSpaces(params: {
       audioBuffer: params.audioBuffer,
       deadline: Date.now() + perSpaceMs,
     });
-    if (sad) return { videoBuffer: sad, tag: 'hf-sadtalker-free' };
+    if (sad) {
+      const verified = await acceptAnimatorBuffer(sad, 'sadtalker');
+      if (verified) return { videoBuffer: verified, tag: 'hf-sadtalker-free' };
+    }
   } catch (err) {
     // Try the next free Space — failure logged for diagnosis.
     logProviderError('hf sadtalker space', err);
@@ -1135,7 +1386,10 @@ export async function animateNarratorWithFreeHfSpaces(params: {
       targetDur: params.targetDur,
       deadline: Date.now() + perSpaceMs,
     });
-    if (echo) return { videoBuffer: echo, tag: 'hf-echomimic-free' };
+    if (echo) {
+      const verified = await acceptAnimatorBuffer(echo, 'echomimic');
+      if (verified) return { videoBuffer: verified, tag: 'hf-echomimic-free' };
+    }
   } catch (err) {
     // Fall through to the paid/overlay chain — failure logged.
     logProviderError('hf echomimic space', err);
