@@ -6,10 +6,15 @@ import android.app.DownloadManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.content.res.ColorStateList;
+import android.graphics.Typeface;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
 import android.webkit.CookieManager;
 import android.webkit.DownloadListener;
 import android.webkit.PermissionRequest;
@@ -19,6 +24,10 @@ import android.webkit.WebChromeClient;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.ProgressBar;
+import android.widget.TextView;
 import android.widget.Toast;
 
 /**
@@ -41,6 +50,7 @@ public class MainActivity extends Activity {
     private static final int PERMISSION_REQUEST = 1002;
 
     private WebView webView;
+    private View loadingOverlay;
     private ValueCallback<Uri[]> filePathCallback;
     private PermissionRequest pendingPermissionRequest;
 
@@ -51,7 +61,39 @@ public class MainActivity extends Activity {
         // No white flash and no splash: the WebView starts on the app's
         // own dark background until the page paints.
         webView.setBackgroundColor(0xFF07060B);
-        setContentView(webView);
+
+        // Branded loading overlay (v1.1.3): from the very first frame the
+        // owner sees the app's own dark brand screen with its name and a
+        // spinner — never a black or white void while the page loads.
+        // It removes itself the moment the page has painted.
+        FrameLayout rootLayout = new FrameLayout(this);
+        rootLayout.setBackgroundColor(0xFF07060B);
+        rootLayout.addView(webView, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT));
+
+        LinearLayout overlay = new LinearLayout(this);
+        overlay.setOrientation(LinearLayout.VERTICAL);
+        overlay.setGravity(Gravity.CENTER);
+        overlay.setBackgroundColor(0xFF07060B);
+        ProgressBar spinner = new ProgressBar(this);
+        spinner.setIndeterminateTintList(ColorStateList.valueOf(0xFFA855F7));
+        overlay.addView(spinner);
+        TextView brand = new TextView(this);
+        brand.setText("Dream Video AI");
+        brand.setTextColor(0xFFF5F3FF);
+        brand.setTextSize(20);
+        brand.setTypeface(Typeface.DEFAULT_BOLD);
+        LinearLayout.LayoutParams brandParams = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT);
+        brandParams.topMargin = (int) (16 * getResources().getDisplayMetrics().density);
+        overlay.addView(brand, brandParams);
+        loadingOverlay = overlay;
+        rootLayout.addView(overlay, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT));
+        setContentView(rootLayout);
 
         WebSettings s = webView.getSettings();
         s.setJavaScriptEnabled(true);
@@ -67,7 +109,23 @@ public class MainActivity extends Activity {
 
         webView.setWebViewClient(new WebViewClient() {
             @Override
+            public void onPageFinished(WebView view, String url) {
+                super.onPageFinished(view, url);
+                if (loadingOverlay != null) {
+                    loadingOverlay.setVisibility(View.GONE);
+                }
+            }
+
+            @Override
             public boolean shouldOverrideUrlLoading(WebView view, String url) {
+                // blob:/data: navigations can never be real pages — the old
+                // blob-URL video download used one and threw the owner out
+                // of the app. Swallow them; downloads go through the
+                // DownloadListener + DownloadManager instead.
+                String scheme = Uri.parse(url).getScheme();
+                if ("blob".equals(scheme) || "data".equals(scheme)) {
+                    return true;
+                }
                 Uri uri = Uri.parse(url);
                 String host = uri.getHost() == null ? "" : uri.getHost();
                 if (host.endsWith("run.app") || host.endsWith("github.dev") || host.endsWith("google.com")
@@ -86,6 +144,14 @@ public class MainActivity extends Activity {
         });
 
         webView.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public void onProgressChanged(WebView view, int newProgress) {
+                super.onProgressChanged(view, newProgress);
+                if (newProgress >= 100 && loadingOverlay != null) {
+                    loadingOverlay.setVisibility(View.GONE);
+                }
+            }
+
             @Override
             public boolean onShowFileChooser(WebView view,
                                              ValueCallback<Uri[]> callback,
@@ -201,6 +267,19 @@ public class MainActivity extends Activity {
                 pendingPermissionRequest.deny();
             }
             pendingPermissionRequest = null;
+        }
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        // Persist cookies to disk NOW: the session (refresh) cookie is
+        // what keeps the owner logged in across restarts, and the
+        // WebView's async cookie store can lose it if the app is killed
+        // before its own flush runs («الكود مش ثابت»).
+        try {
+            CookieManager.getInstance().flush();
+        } catch (Exception ignored) {
         }
     }
 

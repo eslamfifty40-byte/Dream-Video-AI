@@ -65,7 +65,8 @@ export interface ProjectItem {
   id: string;
   title: string;
   genre: string;
-  target_duration_min: 5 | 7 | 10;
+  target_duration_min: number;
+  target_duration_sec: number | null;
   aspect_ratio: '9:16' | '16:9' | '1:1';
   resolution: '360p' | '720p' | '1080p';
   captionsEnabled: boolean;

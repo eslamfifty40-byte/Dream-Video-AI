@@ -26,3 +26,21 @@ export function toWesternDigits(s: string): string {
     return String(code - (code >= 0x6f0 ? 0x6f0 : 0x660));
   });
 }
+
+/** Arabic duration label for a total-seconds value, Western digits. */
+export function formatDurationSec(totalSec: number): string {
+  const s = Math.max(0, Math.round(totalSec));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  if (m > 0 && r > 0) return `${m} دقائق و${r} ثانية`;
+  if (m > 0) return `${m} دقائق`;
+  return `${r} ثانية`;
+}
+
+/** Clock-style duration (m:ss), Western digits. */
+export function formatDurationClock(totalSec: number): string {
+  const s = Math.max(0, Math.round(totalSec));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return `${m}:${String(r).padStart(2, '0')}`;
+}

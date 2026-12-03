@@ -20,15 +20,56 @@ export function getDeviceFingerprint(): string {
           : `${Date.now()}_${Math.random().toString(36).slice(2)}`;
       window.localStorage.setItem(storageKey, existing);
     }
+    // Orientation-invariant screen size (min|max): rotating the phone
+    // swaps screen.width/height, which used to change the fingerprint,
+    // invalidate the refresh session AND trip the one-device binding —
+    // the «الكود مش ثابت» bug. Portrait activations keep the exact same
+    // fingerprint string as before (width was already the smaller side).
+    const smallerSide = Math.min(screen.width, screen.height);
+    const largerSide = Math.max(screen.width, screen.height);
     const hw = [
       navigator.language,
-      screen.width,
-      screen.height,
+      smallerSide,
+      largerSide,
       Intl.DateTimeFormat().resolvedOptions().timeZone,
     ].join('|');
     return `${existing}::${hw}`;
   } catch {
     return 'browser-device-fallback';
+  }
+}
+
+// Refresh-token persistence (v1.1.3): the session cookie alone did not
+// survive app restarts inside the Android WebView on the codespace
+// domain, so the rotated refresh token is ALSO kept in localStorage
+// (DOM storage is enabled in the wrapper and is never touched by the
+// in-app updater, which clears only Cache Storage + service workers).
+// The token remains device-bound and revocable server-side.
+const REFRESH_TOKEN_KEY = 'dv_refresh_token';
+
+export function saveRefreshToken(token: string | null | undefined): void {
+  try {
+    if (token) {
+      window.localStorage.setItem(REFRESH_TOKEN_KEY, token);
+    }
+  } catch {
+    // Storage unavailable: the cookie path still applies.
+  }
+}
+
+export function clearRefreshToken(): void {
+  try {
+    window.localStorage.removeItem(REFRESH_TOKEN_KEY);
+  } catch {
+    // Ignore storage errors on logout.
+  }
+}
+
+function getStoredRefreshToken(): string | null {
+  try {
+    return window.localStorage.getItem(REFRESH_TOKEN_KEY);
+  } catch {
+    return null;
   }
 }
 
@@ -77,6 +118,7 @@ export async function apiFetch<T = unknown>(
 export async function tryRefreshSession(): Promise<{
   role: 'user' | 'admin';
   accessToken: string;
+  refreshToken?: string;
   user?: {
     id: string;
     label: string;
@@ -94,12 +136,23 @@ export async function tryRefreshSession(): Promise<{
         'X-Requested-With': 'XMLHttpRequest',
       },
       credentials: 'include',
-      body: JSON.stringify({ deviceFingerprint: getDeviceFingerprint() }),
+      body: JSON.stringify({
+        deviceFingerprint: getDeviceFingerprint(),
+        // Fallback for when the WebView dropped the session cookie:
+        // the server accepts the localStorage-persisted token instead.
+        refreshToken: getStoredRefreshToken(),
+      }),
     });
-    if (!res.ok) return null;
+    if (!res.ok) {
+      if (res.status === 401) clearRefreshToken();
+      return null;
+    }
     const data = await res.json();
     if (data.accessToken) {
       setAccessToken(data.accessToken);
+      // Persist the ROTATED token: the previous one is now revoked, so
+      // keeping it would break the next restart's refresh.
+      if (data.refreshToken) saveRefreshToken(data.refreshToken);
       return data;
     }
     return null;

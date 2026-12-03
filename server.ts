@@ -47,8 +47,10 @@ import {
   startBackgroundPublishScheduler,
   verifySignedOAuthState,
 } from './server/publishing.ts';
+import { getJwtSecret } from './server/crypto.ts';
 import {
   enqueueProjectRender,
+  getRenderPreflightError,
   loadDecryptedUpload,
   saveEncryptedUpload,
 } from './server/videoPipeline.ts';
@@ -89,6 +91,74 @@ function parseCookieHeader(req: express.Request, name: string): string | null {
     }
   }
   return null;
+}
+
+/**
+ * Free-form video duration (v1.1.3): the owner types minutes + seconds
+ * himself. Accepts targetDurationSec (preferred) or the legacy
+ * targetDurationMin; the valid total range is 30 seconds .. 30 minutes.
+ * Returns null when a duration was supplied but is out of range.
+ */
+const MIN_DURATION_SEC = 30;
+const MAX_DURATION_SEC = 30 * 60;
+function parseTargetDurationSec(body: {
+  targetDurationSec?: unknown;
+  targetDurationMin?: unknown;
+}): number | null {
+  const rawSec = Number(body.targetDurationSec);
+  if (body.targetDurationSec !== undefined && Number.isFinite(rawSec)) {
+    const s = Math.round(rawSec);
+    return s >= MIN_DURATION_SEC && s <= MAX_DURATION_SEC ? s : null;
+  }
+  const rawMin = Number(body.targetDurationMin);
+  if (body.targetDurationMin !== undefined && Number.isFinite(rawMin)) {
+    const s = Math.round(rawMin * 60);
+    return s >= MIN_DURATION_SEC && s <= MAX_DURATION_SEC ? s : null;
+  }
+  return 5 * 60; // default when nothing was supplied
+}
+
+const DURATION_RANGE_ERROR =
+  'مدة الفيديو لازم تكون من 30 ثانية إلى 30 دقيقة — راجع خانتي الدقائق والثواني.';
+
+/**
+ * Short-lived signed download tokens (v1.1.3): the web UI asks for one
+ * while authenticated, then points the browser/WebView at the file URL.
+ * The Android DownloadListener can then save the MP4 through the system
+ * DownloadManager — no blob: URL, no navigation away from the app.
+ */
+function signVideoDownloadToken(projectId: string, subjectId: string): string {
+  const exp = Date.now() + 10 * 60 * 1000;
+  const payload = `${projectId}.${subjectId}.${exp}`;
+  const sig = crypto
+    .createHmac('sha256', getJwtSecret())
+    .update(payload)
+    .digest('base64url');
+  return `${Buffer.from(payload, 'utf8').toString('base64url')}.${sig}`;
+}
+
+function verifyVideoDownloadToken(
+  token: string,
+  projectId: string,
+): string | null {
+  try {
+    const [payloadB64, sig] = String(token).split('.');
+    if (!payloadB64 || !sig) return null;
+    const payload = Buffer.from(payloadB64, 'base64url').toString('utf8');
+    const expected = crypto
+      .createHmac('sha256', getJwtSecret())
+      .update(payload)
+      .digest('base64url');
+    const a = Buffer.from(sig);
+    const b = Buffer.from(expected);
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+    const [pid, subjectId, expStr] = payload.split('.');
+    if (pid !== projectId || !subjectId) return null;
+    if (!expStr || Number(expStr) < Date.now()) return null;
+    return subjectId;
+  } catch {
+    return null;
+  }
 }
 
 // ======================= RUNTIME SELF-CHECK =======================
@@ -168,6 +238,11 @@ app.post('/api/auth/login', authRateLimiter, async (req, res) => {
   res.json({
     role: 'user',
     accessToken: result.accessToken,
+    // Also returned in the body so the client can persist it in
+    // localStorage: WebView cookie storage proved unreliable on the
+    // codespace domain («الكود مش ثابت»). The token stays device-bound
+    // and revocable server-side either way.
+    refreshToken: result.refreshToken,
     user: result.user,
   });
 });
@@ -198,6 +273,7 @@ app.post('/api/auth/admin/login', authRateLimiter, async (req, res) => {
   res.json({
     role: 'admin',
     accessToken: result.accessToken,
+    refreshToken: result.refreshToken,
   });
 });
 
@@ -206,8 +282,15 @@ app.post('/api/auth/refresh', (req, res) => {
     res.status(403).json({ error: 'طلب غير مصرح به.' });
     return;
   }
-  const rawRefresh = parseCookieHeader(req, 'dv_refresh');
-  const { deviceFingerprint } = (req.body || {}) as { deviceFingerprint?: string };
+  const { deviceFingerprint, refreshToken: bodyRefreshToken } = (req.body ||
+    {}) as { deviceFingerprint?: string; refreshToken?: string };
+  // Cookie first; the localStorage-persisted token is the fallback for
+  // WebViews/domains where the cookie does not survive an app restart.
+  const rawRefresh =
+    parseCookieHeader(req, 'dv_refresh') ||
+    (typeof bodyRefreshToken === 'string' && bodyRefreshToken
+      ? bodyRefreshToken
+      : null);
   if (!rawRefresh || !deviceFingerprint) {
     res.status(401).json({ error: 'لا توجد جلسة نشطة.' });
     return;
@@ -224,6 +307,9 @@ app.post('/api/auth/refresh', (req, res) => {
   res.json({
     role: rotated.role,
     accessToken: rotated.accessToken,
+    // The client persists this rotation in localStorage so the NEXT
+    // restart uses the fresh token even if the cookie was lost.
+    refreshToken: rotated.refreshToken,
     user: rotated.user,
   });
 });
@@ -593,29 +679,39 @@ app.post(
   authenticateMiddleware,
   async (req, res) => {
     try {
-      const { storyText, genre, targetDurationMin, defaultVoiceId } = req.body as {
-        storyText?: string;
-        genre?: string;
-        targetDurationMin?: number;
-        defaultVoiceId?: string;
-      };
+      const { storyText, genre, targetDurationMin, targetDurationSec, defaultVoiceId } =
+        req.body as {
+          storyText?: string;
+          genre?: string;
+          targetDurationMin?: number;
+          targetDurationSec?: number;
+          defaultVoiceId?: string;
+        };
       if (!storyText || storyText.trim().length < 5) {
         res.status(400).json({ error: 'اكتب القصة أو سجلها بالصوت أولاً.' });
         return;
       }
-      // Enforce minimum 5 minutes strictly: only 5, 7, or 10 minutes
-      const allowedDurations = [5, 7, 10] as const;
-      const durationMin = allowedDurations.includes(targetDurationMin as 5 | 7 | 10)
-        ? (targetDurationMin as 5 | 7 | 10)
-        : 5;
+      // Free-form duration (v1.1.3): any total from 30 seconds to 30 minutes.
+      const durationSec = parseTargetDurationSec({
+        targetDurationSec,
+        targetDurationMin,
+      });
+      if (durationSec === null) {
+        res.status(400).json({ error: DURATION_RANGE_ERROR });
+        return;
+      }
 
       const scenes = await generateFullLengthScenes({
         storyText: storyText.trim(),
         genre: genre || 'دراما',
-        targetDurationMin: durationMin,
+        targetDurationSec: durationSec,
         defaultVoiceId: defaultVoiceId || 'tarek',
       });
-      res.json({ scenes, targetDurationMin: durationMin });
+      res.json({
+        scenes,
+        targetDurationSec: durationSec,
+        targetDurationMin: Math.round(durationSec / 60),
+      });
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : 'تعذر تجهيز المشاهد.',
@@ -668,7 +764,7 @@ app.get('/api/projects', authenticateMiddleware, (req: AuthenticatedRequest, res
   const ownerCodeId = req.principal!.subjectId;
   const rows = db
     .prepare(
-      `SELECT id, title, genre, target_duration_min, aspect_ratio, resolution, captions_enabled, music_enabled,
+      `SELECT id, title, genre, target_duration_min, target_duration_sec, aspect_ratio, resolution, captions_enabled, music_enabled,
               story_text, narrator_image_path IS NOT NULL AS has_narrator_image, face_lock_json, scenes_json,
               status, progress, current_stage, last_completed_scene_index, output_video_path IS NOT NULL AS has_output_video,
               error_message, created_at, updated_at
@@ -705,21 +801,24 @@ app.post('/api/projects', authenticateMiddleware, (req: AuthenticatedRequest, re
 
   const id = `prj_${crypto.randomUUID()}`;
   const now = new Date().toISOString();
-  const durationMin = [5, 7, 10].includes(Number(body.targetDurationMin))
-    ? Number(body.targetDurationMin)
-    : 5;
+  const durationSec = parseTargetDurationSec(body);
+  if (durationSec === null) {
+    res.status(400).json({ error: DURATION_RANGE_ERROR });
+    return;
+  }
 
   db.prepare(
     `INSERT INTO projects (
-      id, owner_code_id, title, genre, target_duration_min, aspect_ratio, resolution,
+      id, owner_code_id, title, genre, target_duration_min, target_duration_sec, aspect_ratio, resolution,
       captions_enabled, music_enabled, story_text, scenes_json, status, progress, current_stage, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', 0, 'مسودة محفوظة تلقائياً', ?, ?)`,
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', 0, 'مسودة محفوظة تلقائياً', ?, ?)`,
   ).run(
     id,
     ownerCodeId,
     body.title?.trim() || 'مشروع جديد من الخيال',
     body.genre || 'دراما',
-    durationMin,
+    Math.round(durationSec / 60),
+    durationSec,
     body.aspectRatio || '9:16',
     body.resolution || '720p',
     body.captionsEnabled !== false ? 1 : 0,
@@ -748,9 +847,11 @@ app.put('/api/projects/:id', authenticateMiddleware, (req: AuthenticatedRequest,
     scenes?: GeneratedScene[];
   };
 
-  const durationMin = [5, 7, 10].includes(Number(body.targetDurationMin))
-    ? Number(body.targetDurationMin)
-    : 5;
+  const durationSec = parseTargetDurationSec(body);
+  if (durationSec === null) {
+    res.status(400).json({ error: DURATION_RANGE_ERROR });
+    return;
+  }
 
   const result = db
     .prepare(
@@ -758,6 +859,7 @@ app.put('/api/projects/:id', authenticateMiddleware, (req: AuthenticatedRequest,
          title = COALESCE(?, title),
          genre = COALESCE(?, genre),
          target_duration_min = ?,
+         target_duration_sec = ?,
          aspect_ratio = COALESCE(?, aspect_ratio),
          resolution = COALESCE(?, resolution),
          captions_enabled = ?,
@@ -770,7 +872,8 @@ app.put('/api/projects/:id', authenticateMiddleware, (req: AuthenticatedRequest,
     .run(
       body.title ?? null,
       body.genre ?? null,
-      durationMin,
+      Math.round(durationSec / 60),
+      durationSec,
       body.aspectRatio ?? null,
       body.resolution ?? null,
       body.captionsEnabled !== false ? 1 : 0,
@@ -801,6 +904,7 @@ app.post(
           title: string;
           genre: string;
           target_duration_min: number;
+          target_duration_sec: number | null;
           aspect_ratio: string;
           resolution: string;
           captions_enabled: number;
@@ -819,16 +923,17 @@ app.post(
     const now = new Date().toISOString();
     db.prepare(
       `INSERT INTO projects (
-        id, owner_code_id, title, genre, target_duration_min, aspect_ratio, resolution,
+        id, owner_code_id, title, genre, target_duration_min, target_duration_sec, aspect_ratio, resolution,
         captions_enabled, music_enabled, story_text, narrator_image_path, face_lock_json, scenes_json,
         status, progress, current_stage, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', 0, 'نسخة مكررة', ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', 0, 'نسخة مكررة', ?, ?)`,
     ).run(
       newId,
       ownerCodeId,
       `${src.title} (نسخة)`,
       src.genre,
       src.target_duration_min,
+      src.target_duration_sec ?? src.target_duration_min * 60,
       src.aspect_ratio,
       src.resolution,
       src.captions_enabled,
@@ -962,11 +1067,30 @@ app.post(
     }
 
     const project = db
-      .prepare('SELECT id FROM projects WHERE id = ? AND owner_code_id = ?')
-      .get(projectId, principal.subjectId);
+      .prepare(
+        'SELECT id, scenes_json, narrator_image_path FROM projects WHERE id = ? AND owner_code_id = ?',
+      )
+      .get(projectId, principal.subjectId) as
+      | {
+          id: string;
+          scenes_json: string;
+          narrator_image_path: string | null;
+        }
+      | undefined;
     if (!project) {
       res.status(404).json({ error: 'المشروع غير موجود.' });
       return;
+    }
+
+    // Pre-flight (v1.1.3): a full render with a missing service key is
+    // refused HERE with a clear Arabic error — never queued, never
+    // charged, never degraded into a fake "successful" video.
+    if (typeof singleSceneIndex !== 'number') {
+      const preflightError = getRenderPreflightError(project);
+      if (preflightError) {
+        res.status(400).json({ error: preflightError });
+        return;
+      }
     }
 
     enqueueProjectRender(projectId, principal.subjectId, singleSceneIndex);
@@ -1029,6 +1153,70 @@ app.get(
     res.sendFile(safePath);
   },
 );
+
+// v1.1.3 download flow: the authenticated UI requests a short-lived
+// signed link, then navigates to it. The response carries
+// Content-Disposition: attachment, so the Android WebView's
+// DownloadListener hands the file to the system DownloadManager
+// (visible completion, saved on the device) and the app never
+// navigates away — replacing the old blob: URL download that threw
+// the owner out of the app.
+app.post(
+  '/api/projects/:id/download-link',
+  authenticateMiddleware,
+  (req: AuthenticatedRequest, res) => {
+    const row = db
+      .prepare(
+        'SELECT output_video_path FROM projects WHERE id = ? AND owner_code_id = ?',
+      )
+      .get(String(req.params.id), req.principal!.subjectId) as
+      | { output_video_path: string | null }
+      | undefined;
+
+    if (!row?.output_video_path || !fs.existsSync(row.output_video_path)) {
+      res.status(404).json({ error: 'ملف الفيديو غير متاح بعد.' });
+      return;
+    }
+
+    const token = signVideoDownloadToken(
+      String(req.params.id),
+      req.principal!.subjectId,
+    );
+    res.json({
+      url: `/api/projects/${req.params.id}/video-file?dt=${encodeURIComponent(token)}`,
+    });
+  },
+);
+
+app.get('/api/projects/:id/video-file', (req, res) => {
+  const projectId = String(req.params.id);
+  const subjectId = verifyVideoDownloadToken(
+    String(req.query.dt || ''),
+    projectId,
+  );
+  if (!subjectId) {
+    res
+      .status(401)
+      .json({ error: 'رابط التحميل منتهي أو غير صالح — أعد طلب التحميل من داخل التطبيق.' });
+    return;
+  }
+
+  const row = db
+    .prepare(
+      'SELECT output_video_path FROM projects WHERE id = ? AND owner_code_id = ?',
+    )
+    .get(projectId, subjectId) as
+    | { output_video_path: string | null }
+    | undefined;
+
+  if (!row?.output_video_path || !fs.existsSync(row.output_video_path)) {
+    res.status(404).json({ error: 'ملف الفيديو غير متاح بعد.' });
+    return;
+  }
+
+  const safePath = assertPathInside(RENDERS_DIR, row.output_video_path);
+  res.download(safePath, `DreamVideoAI_${projectId}.mp4`);
+});
 
 // ======================= OAUTH PUBLISHING & CRON SCHEDULER =======================
 

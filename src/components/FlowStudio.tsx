@@ -31,6 +31,7 @@ import type {
   VoiceTone,
 } from '../types';
 import { VoiceStudioModal } from './VoiceStudioModal';
+import { formatDurationSec, toWesternDigits } from '../lib/format';
 
 interface FlowStudioProps {
   projects: ProjectItem[];
@@ -39,7 +40,6 @@ interface FlowStudioProps {
 }
 
 const GENRES = ['دراما', 'رعب', 'كوميدي', 'غموض وإثارة', 'قصص واقعية'] as const;
-const DURATIONS: Array<5 | 7 | 10> = [5, 7, 10]; // Mandatory minimum 5 min!
 
 export const FlowStudio: React.FC<FlowStudioProps> = ({
   projects,
@@ -49,7 +49,18 @@ export const FlowStudio: React.FC<FlowStudioProps> = ({
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   const [title, setTitle] = useState('قصة جديدة بالذكاء الاصطناعي');
   const [genre, setGenre] = useState<string>('دراما');
-  const [targetDurationMin, setTargetDurationMin] = useState<5 | 7 | 10>(5);
+  // Free-form duration (v1.1.3): the owner types minutes + seconds
+  // himself (Latin digits, fields fully clearable). Valid total range:
+  // 30 seconds .. 30 minutes; anything outside shows a clear error.
+  const [durationMinText, setDurationMinText] = useState('5');
+  const [durationSecText, setDurationSecText] = useState('0');
+  const durationTotalSec =
+    (parseInt(durationMinText || '0', 10) || 0) * 60 +
+    (parseInt(durationSecText || '0', 10) || 0);
+  const durationError =
+    durationTotalSec < 30 || durationTotalSec > 30 * 60
+      ? 'مدة الفيديو لازم تكون من 30 ثانية إلى 30 دقيقة.'
+      : null;
   const [aspectRatio, setAspectRatio] = useState<'9:16' | '16:9' | '1:1'>('9:16');
   const [resolution, setResolution] = useState<'360p' | '720p' | '1080p'>('720p');
   const [captionsEnabled, setCaptionsEnabled] = useState(true);
@@ -123,9 +134,10 @@ export const FlowStudio: React.FC<FlowStudioProps> = ({
     setActiveProjectId(prj.id);
     setTitle(prj.title);
     setGenre(prj.genre || 'دراما');
-    setTargetDurationMin(
-      [5, 7, 10].includes(prj.target_duration_min) ? prj.target_duration_min : 5,
-    );
+    const loadedTotalSec =
+      prj.target_duration_sec ?? prj.target_duration_min * 60;
+    setDurationMinText(String(Math.floor(loadedTotalSec / 60)));
+    setDurationSecText(String(loadedTotalSec % 60));
     setAspectRatio(prj.aspect_ratio || '9:16');
     setResolution(prj.resolution || '720p');
     setCaptionsEnabled(prj.captionsEnabled);
@@ -167,7 +179,7 @@ export const FlowStudio: React.FC<FlowStudioProps> = ({
       body: JSON.stringify({
         title,
         genre,
-        targetDurationMin,
+        targetDurationSec: durationTotalSec,
         aspectRatio,
         resolution,
         captionsEnabled,
@@ -193,7 +205,7 @@ export const FlowStudio: React.FC<FlowStudioProps> = ({
           body: JSON.stringify({
             title,
             genre,
-            targetDurationMin,
+            targetDurationSec: durationTotalSec,
             aspectRatio,
             resolution,
             captionsEnabled,
@@ -215,7 +227,8 @@ export const FlowStudio: React.FC<FlowStudioProps> = ({
     activeProjectId,
     title,
     genre,
-    targetDurationMin,
+    durationMinText,
+    durationSecText,
     aspectRatio,
     resolution,
     captionsEnabled,
@@ -266,7 +279,7 @@ export const FlowStudio: React.FC<FlowStudioProps> = ({
       body: JSON.stringify({
         title: `مشروع جديد ${projects.length + 1}`,
         genre: 'دراما',
-        targetDurationMin: 5,
+        targetDurationSec: 300,
         aspectRatio: '9:16',
         resolution: '720p',
       }),
@@ -406,6 +419,10 @@ export const FlowStudio: React.FC<FlowStudioProps> = ({
       setStudioAlert('اكتب القصة أو سجلها بالصوت أولاً.');
       return;
     }
+    if (durationError) {
+      setStudioAlert(durationError);
+      return;
+    }
     setStudioAlert(null);
     setGeneratingScript(true);
     try {
@@ -417,7 +434,7 @@ export const FlowStudio: React.FC<FlowStudioProps> = ({
           body: JSON.stringify({
             storyText,
             genre,
-            targetDurationMin,
+            targetDurationSec: durationTotalSec,
             defaultVoiceId,
           }),
         },
@@ -489,6 +506,10 @@ export const FlowStudio: React.FC<FlowStudioProps> = ({
 
   const handleStartFullRender = async (singleSceneIndex?: number) => {
     setStudioAlert(null);
+    if (typeof singleSceneIndex !== 'number' && durationError) {
+      setStudioAlert(durationError);
+      return;
+    }
     try {
       const pid = await ensureProjectExists();
       if (scenes.length === 0) {
@@ -500,7 +521,7 @@ export const FlowStudio: React.FC<FlowStudioProps> = ({
         body: JSON.stringify({
           title,
           genre,
-          targetDurationMin,
+          targetDurationSec: durationTotalSec,
           aspectRatio,
           resolution,
           captionsEnabled,
@@ -529,12 +550,18 @@ export const FlowStudio: React.FC<FlowStudioProps> = ({
   const handleDownloadMp4 = async () => {
     if (!activeProjectId) return;
     try {
-      const blobUrl = await fetchAuthorizedBlobUrl(
-        `/api/projects/${activeProjectId}/video?download=1`,
+      // v1.1.3: signed download link + a plain anchor navigation. The
+      // server answers with Content-Disposition: attachment, so the
+      // Android WebView's DownloadListener hands the MP4 to the system
+      // DownloadManager and the app stays exactly where it is. The old
+      // blob: URL approach could not be downloaded by the WebView and
+      // threw the owner out of the app.
+      const { url } = await apiFetch<{ url: string }>(
+        `/api/projects/${activeProjectId}/download-link`,
+        { method: 'POST' },
       );
       const a = document.createElement('a');
-      a.href = blobUrl;
-      a.download = `DreamVideoAI_${title.replace(/\s+/g, '_')}.mp4`;
+      a.href = url;
       document.body.appendChild(a);
       a.click();
       a.remove();
@@ -611,7 +638,10 @@ export const FlowStudio: React.FC<FlowStudioProps> = ({
                       {p.title}
                     </p>
                     <p className="mt-0.5 text-[11px] text-zinc-400">
-                      {p.target_duration_min} دقائق · {p.aspect_ratio} ·{' '}
+                      {formatDurationSec(
+                        p.target_duration_sec ?? p.target_duration_min * 60,
+                      )}{' '}
+                      · {p.aspect_ratio} ·{' '}
                       {p.status === 'completed'
                         ? 'مكتمل'
                         : p.status === 'rendering'
@@ -917,28 +947,59 @@ export const FlowStudio: React.FC<FlowStudioProps> = ({
             />
           </div>
 
-          {/* Mandatory Duration (ONLY 5 / 7 / 10 min) + Format + Resolution + Toggles */}
+          {/* Free Duration (minutes + seconds typed by the owner) + Format + Resolution + Toggles */}
           <div className="mt-5 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
             <div>
               <span className="block text-xs font-medium text-zinc-300">
-                مدة الفيديو الكامل
+                مدة الفيديو الكامل (اخترها بنفسك)
               </span>
-              <div className="mt-1.5 grid grid-cols-3 gap-1.5">
-                {DURATIONS.map((min) => (
-                  <button
-                    key={min}
-                    type="button"
-                    onClick={() => setTargetDurationMin(min)}
-                    className={`min-h-[42px] rounded-xl border font-mono-num text-xs font-bold transition whitespace-nowrap ${
-                      targetDurationMin === min
-                        ? 'border-amber-500 bg-amber-500 text-black'
-                        : 'border-white/10 bg-[#07060B] text-zinc-300 hover:border-white/25'
-                    }`}
-                  >
-                    {min} دقائق
-                  </button>
-                ))}
+              <div className="mt-1.5 flex items-center gap-1.5" dir="ltr">
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  pattern="[0-9]*"
+                  dir="ltr"
+                  value={durationMinText}
+                  onChange={(e) =>
+                    setDurationMinText(
+                      toWesternDigits(e.target.value).replace(/[^0-9]/g, ''),
+                    )
+                  }
+                  placeholder="5"
+                  aria-label="الدقائق"
+                  className="min-h-[42px] w-full min-w-0 rounded-xl border border-white/15 bg-[#07060B] px-3 text-center font-mono-num text-sm font-bold text-white focus:border-purple-500 focus:outline-none"
+                />
+                <span className="shrink-0 text-xs font-semibold text-zinc-300">
+                  دقائق
+                </span>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  pattern="[0-9]*"
+                  dir="ltr"
+                  value={durationSecText}
+                  onChange={(e) =>
+                    setDurationSecText(
+                      toWesternDigits(e.target.value).replace(/[^0-9]/g, ''),
+                    )
+                  }
+                  placeholder="0"
+                  aria-label="الثواني"
+                  className="min-h-[42px] w-full min-w-0 rounded-xl border border-white/15 bg-[#07060B] px-3 text-center font-mono-num text-sm font-bold text-white focus:border-purple-500 focus:outline-none"
+                />
+                <span className="shrink-0 text-xs font-semibold text-zinc-300">
+                  ثوانٍ
+                </span>
               </div>
+              {durationError ? (
+                <p className="mt-1.5 text-[11px] font-semibold text-red-400">
+                  {durationError}
+                </p>
+              ) : (
+                <p className="mt-1.5 text-[11px] text-zinc-400">
+                  المدة المختارة: {formatDurationSec(durationTotalSec)}
+                </p>
+              )}
             </div>
 
             <div>
@@ -1051,7 +1112,7 @@ export const FlowStudio: React.FC<FlowStudioProps> = ({
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h3 className="font-display text-base font-bold text-white">
-                  تقدّم إنتاج الفيديو الكامل ({targetDurationMin} دقائق)
+                  تقدّم إنتاج الفيديو الكامل ({formatDurationSec(durationTotalSec)})
                 </h3>
                 <p className="mt-0.5 text-xs text-zinc-300">{renderStage}</p>
               </div>

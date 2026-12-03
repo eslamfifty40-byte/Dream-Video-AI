@@ -1,6 +1,11 @@
 import { KeyRound, Lock, ShieldCheck, UserCheck } from 'lucide-react';
 import React, { useEffect, useState } from 'react';
-import { apiFetch, getDeviceFingerprint, setAccessToken } from '../lib/api';
+import {
+  apiFetch,
+  getDeviceFingerprint,
+  saveRefreshToken,
+  setAccessToken,
+} from '../lib/api';
 import type { UserProfile } from '../types';
 import { PWAInstallButton } from './PWAInstallButton';
 
@@ -46,6 +51,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
       const data = await apiFetch<{
         role: 'user';
         accessToken: string;
+        refreshToken?: string;
         user: UserProfile;
       }>('/api/auth/login', {
         method: 'POST',
@@ -55,6 +61,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
         }),
       });
       setAccessToken(data.accessToken);
+      saveRefreshToken(data.refreshToken);
       onLoginSuccess({ role: 'user', user: data.user });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'تعذر تسجيل الدخول.');
@@ -88,6 +95,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
         const loginData = await apiFetch<{
           role: 'admin';
           accessToken: string;
+          refreshToken?: string;
         }>('/api/auth/admin/login', {
           method: 'POST',
           body: JSON.stringify({
@@ -96,6 +104,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
           }),
         });
         setAccessToken(loginData.accessToken);
+        saveRefreshToken(loginData.refreshToken);
         onLoginSuccess({ role: 'admin' });
       } catch (err) {
         setError(err instanceof Error ? err.message : 'تعذر حفظ رمز المالك.');
@@ -111,17 +120,19 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
     }
     setLoading(true);
     try {
-      const data = await apiFetch<{ role: 'admin'; accessToken: string }>(
-        '/api/auth/admin/login',
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            passcode: adminPasscode.trim(),
-            deviceFingerprint: getDeviceFingerprint(),
-          }),
-        },
-      );
+      const data = await apiFetch<{
+        role: 'admin';
+        accessToken: string;
+        refreshToken?: string;
+      }>('/api/auth/admin/login', {
+        method: 'POST',
+        body: JSON.stringify({
+          passcode: adminPasscode.trim(),
+          deviceFingerprint: getDeviceFingerprint(),
+        }),
+      });
       setAccessToken(data.accessToken);
+      saveRefreshToken(data.refreshToken);
       onLoginSuccess({ role: 'admin' });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'رمز المالك غير صحيح.');

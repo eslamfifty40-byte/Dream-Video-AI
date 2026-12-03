@@ -396,17 +396,15 @@ export async function analyzeUploadedVoiceProfile(params: {
 export async function generateFullLengthScenes(params: {
   storyText: string;
   genre: string;
-  targetDurationMin: 5 | 7 | 10;
+  targetDurationSec: number;
   defaultVoiceId: string;
 }): Promise<GeneratedScene[]> {
-  const totalTargetSec = params.targetDurationMin * 60;
-  // Internally split long video into coherent 6-10s scenes (narrator + B-roll intercut)
-  const targetSceneCount =
-    params.targetDurationMin === 5
-      ? 36
-      : params.targetDurationMin === 7
-        ? 48
-        : 64;
+  const totalTargetSec = Math.round(params.targetDurationSec);
+  // Internally split the video into coherent ~8s scenes (narrator + B-roll intercut)
+  const targetSceneCount = Math.max(
+    4,
+    Math.min(220, Math.round(totalTargetSec / 8.3)),
+  );
 
   const normalizeScenes = (
     rawScenes: Array<{
@@ -482,9 +480,26 @@ export async function generateFullLengthScenes(params: {
     return mapped;
   };
 
-  if (ai) {
-    try {
-      const prompt = `أنت مخرج وسيناريست محترف بتكتب قصص كاملة باللهجة المصرية الشعبية الأصيلة فقط (عامية مصرية قاهرية 100% — ممنوع تماماً الفصحى وممنوع أي حروف أو كلمات إنجليزية في نص الكلام).
+  // LOUD FAILURE (v1.1.3): the script is generated ONLY by Gemini.
+  // There is deliberately NO local fallback builder: the previous one
+  // silently turned the user's raw prompt/instructions into "scenes",
+  // which shipped as a garbage video that still charged the balance.
+  // If Gemini is unavailable or under-delivers, scene generation fails
+  // here with a clear Arabic error and nothing is rendered or charged.
+  if (!ai) {
+    throw new Error(
+      'مفتاح Gemini غير مُدخل — ادخله من لوحة المالك (الأدمن) قبل تجهيز مشاهد القصة.',
+    );
+  }
+
+  const minAcceptableScenes = Math.max(
+    3,
+    Math.floor(targetSceneCount * 0.6),
+  );
+
+  let parsed: unknown;
+  try {
+    const prompt = `أنت مخرج وسيناريست محترف بتكتب قصص كاملة باللهجة المصرية الشعبية الأصيلة فقط (عامية مصرية قاهرية 100% — ممنوع تماماً الفصحى وممنوع أي حروف أو كلمات إنجليزية في نص الكلام).
 
 فكرة القصة من المستخدم:
 """
@@ -492,13 +507,13 @@ ${params.storyText}
 """
 
 النوع الفني: ${params.genre}
-المدة النهائية المطلوبة للفيديو بالكامل: ${params.targetDurationMin} دقائق (${totalTargetSec} ثانية).
+المدة النهائية المطلوبة للفيديو بالكامل: ${totalTargetSec} ثانية بالتمام.
 قواعد صارمة لمنع التكرار والحشو:
 - يُمنع منعاً باتاً تكرار أي جملة أو إعادة صياغة نفس الفكرة أو استخدام أي عبارات حشو متكررة.
 - كل مشهد لازم يقدّم حدث جديد أو تفصيلة بصرية أو حوار جديد بيدفع القصة للأمام من البداية للتصاعد للذروة للحل.
 
 المطلوب:
-قسّم القصة داخلياً إلى حوالي ${targetSceneCount} مشاهد مترابطة بتسلسل درامي مشوّق يملأ ${params.targetDurationMin} دقائق كاملة (كل مشهد من 7 إلى 10 ثواني).
+قسّم القصة داخلياً إلى حوالي ${targetSceneCount} مشاهد مترابطة بتسلسل درامي مشوّق يملأ ${totalTargetSec} ثانية كاملة (كل مشهد من 7 إلى 10 ثواني).
 بدّل بذكاء بين مشاهد "narrator" (الراوي يحكي قدام الكاميرا بتعبيرات وجهه) ومشاهد "broll" (لقطات سينمائية مصوّرة للأحداث والراوي مستمر في الحكي فوقها)، بحيث يرجع الراوي كل شوية زي مونتاج يوتيوب وتيك توك الاحترافي.
 لكل مشهد اكتب:
 - type: "narrator" أو "broll"
@@ -507,183 +522,50 @@ ${params.storyText}
 - visualPrompt: وصف تفصيلي فريد للمشهد البصري بالعربية لو كان broll (أو تعبير وجه الراوي لو كان narrator)
 - durationSec: رقم من 7 إلى 10.`;
 
-      const resp = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: prompt,
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                type: { type: Type.STRING },
-                text: { type: Type.STRING },
-                tone: { type: Type.STRING },
-                visualPrompt: { type: Type.STRING },
-                durationSec: { type: Type.NUMBER },
-              },
+    const resp = await ai.models.generateContent({
+      model: 'gemini-4-hydrogen',
+      contents: prompt,
+      config: {
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              type: { type: Type.STRING },
+              text: { type: Type.STRING },
+              tone: { type: Type.STRING },
+              visualPrompt: { type: Type.STRING },
+              durationSec: { type: Type.NUMBER },
             },
           },
         },
-      });
-
-      const parsed = JSON.parse(resp.text || '[]');
-      if (Array.isArray(parsed) && parsed.length >= 6) {
-        return normalizeScenes(parsed);
-      }
-    } catch {
-      // Fall through to structured progressive Egyptian scene builder
-    }
-  }
-
-  // Fallback progressive non-repeating Egyptian storyboard builder (never loops user sentences or filler lines)
-  const userSentences = Array.from(
-    new Set(
-      params.storyText
-        .split(/[.!؟\n]+/)
-        .map((s) => s.trim())
-        .filter(Boolean),
-    ),
-  );
-  const topicAnchor = (userSentences[0] || params.storyText.trim() || 'الحكاية الغريبة').slice(
-    0,
-    80,
-  );
-  const avgSec = Math.round(totalTargetSec / targetSceneCount);
-
-  const stageOpeners = [
-    'في اللحظة الأولى كان المكان هادي بشكل يلفت النظر، بس التفاصيل الصغيرة بدأت تحكي سر مختلف.',
-    'الشارع كان فاضي تقريباً، وصوت الهوا بين البيوت القديمة خلّى الإحساس بالتوتر يزيد ثانية ورا ثانية.',
-    'ساعتها قررت أقرب خطوة وأبص بنفسي عشان أفهم أصل الموضوع قبل ما الوقت يفوت.',
-    'الأضواء الخافتة كانت بترسم ظلال طويلة على الحيطة، وكل خطوة قدام كانت بتكشف طرف خيط جديد.',
-    'توقفت لحظة أسمع كويس، وسمعت همس بعيد جاي من آخر الممر كأنه بينادي بالاسم.',
-    'أول ما فتحت الباب القديم، ريحة التراب والذكريات رجّعتني سنين لورا في ثانية واحدة.',
-    'بصيت حواليا بسرعة، ولقيت ورقة مطوية جنب الشباك مكتوب فيها رقم وتاريخ قديم.',
-    'النظرات بين الحاضرين اتغيرت فجأة، والكل بقى عارف إن السكوت ما بقاش حل.',
-    'مسكت الموبايل عشان أوثق اللي شايفه، لكن البطارية نزلت مرة واحدة لـ واحد في المية.',
-    'في الركن البعيد كان فيه صندوق خشب مقفول بقفل نحاس مصدّي بقى له سنين طويلة.',
-    'لما اتكلمت بصوت واطي، صدى الصوت رد عليّا من جوه الأوضة الفاضية بشكل غريب.',
-    'أحد الجيران الكبار في السن طلع من البلكونة وقال لي إن الحكاية دي أقدم بكتير مما أتخيل.',
-    'كل دليل كنا بنلاقيه كان بيربط بين شخصيات ماحدش شك لحظة إنهم يعرفوا بعض.',
-    'المطر بدأ ينزل بغزارة بره، والجو قلب فجأة لسباق حقيقي مع الوقت.',
-    'رجعت أراجع الكلام اللي اتقال من الأول، واكتشفت تفصيلة صغيرة كنت فاكرها عادية.',
-    'الساعة دقت اتناشر بالضبط، وساعتها كل الأبواب المقفولة اتفتحت في نفس اللحظة.',
-    'البطل خد نفس عميق وواجه الموقف بشجاعة رغم إن التوتر كان واضح في عينيه.',
-    'الرسالة الصوتية اللي وصلت بعدها وضّحت سبب الاختفاء الغامض اللي حير الناس كلها.',
-    'مشينا في الطريق الضيق لحد ما وصلنا للمبنى المهجور على أطراف المدينة.',
-    'الضوء اللي ظهر من النافذة اللي فوق أكد لنا إن فيه حد لسه موجود جوه.',
-    'لما طلعنا السلم الخشبي درجة درجة، كل خطوة كانت بتعمل صوت مسموع في السكون.',
-    'اللقاء المباشر كشف نوايا كتير كانت مستخبية ورا الابتسامات الهادية.',
-    'الحقيقة ظهرت قدامنا صريحة وواضحة من غير أي تجميل أو أعذار.',
-    'الكل وقف مذهول قدام الاعتراف اللي غيّر نظرتنا لكل اللي فات.',
-    'بعد المواجهة الصعبة دي، بدأنا نرتب الأوراق عشان نصلّح اللي اتكسر.',
-    'الشمس بدأت تطلع من جديد على المدينة، ومعاها صفحة جديدة خالية من الخوف.',
-    'الدرس اللي طلعنا بيه من التجربة دي علمنا إن الصبر والذكاء دايماً بيكسبوا في النهاية.',
-    'الناس اللي كانوا بعيد رجعوا يتجمعوا تاني بقلوب صافية ونية جديدة.',
-    'المكان اللي كان مليان غموض اتحوّل لذكرى بتتحكي عشان غيرنا يتعلم منها.',
-    'وقبل ما نقفل الصفحة الأخيرة، تأكدنا إن كل حق رجع لصاحبه بالتمام.',
-    'تحت لمبة الشارع الصفرا، لاحظت آثار أقدام متجهة ناحية البوابة الخلفية.',
-    'واحد من الحاضرين حط مفتاح قديم على الترابيزة، وقال إن ده يخص المخزن السري.',
-    'صوت الموتوسيكل اللي عدّى بسرعة في آخر الحارة ساب وراه علامة استفهام كبيرة.',
-    'لما فتحنا الدفتر الجلدي، لقينا أسماء مكتوبة بخط الإيد وتواريخ متقطعة.',
-    'الهوا البارد دخل من الفتحة الضيقة وطفّى الشمعة في أكتر لحظة حرجة.',
-    'بدأت أربط الصور ببعض على الحيطة، وظهر قدامي نمط واضح ما كانش باين الأول.',
-    'كلام الشاهد الوحيد كان متقطع، بس كل كلمة منه كانت بمثابة كنز معلومات.',
-    'نزلنا البدروم بحذر وإحنا منوّرين الكشاف على الحيطان المتقشرة.',
-    'الساعة الحائطية اللي كانت واقفة على تلاتة وتلت بدأت تشتغل لوحدها تاني.',
-    'الأوراق الرسمية اللي طلعت من الدرج المقفول نسفت الرواية اللي كلنا صدقناها.',
-    'فجأة التليفون الأرضي رن رنة طويلة، ولما رديت ما سمعتش غير صوت أنفاس.',
-    'الممر الطويل كان مليان لوحات قديمة، بس واحدة منهم كانت مائلة بشكل مريب.',
-    'لما حرّكنا اللوحة بالراحة، لقينا خزنة حديد صغيرة مدفونة جوه الحيطة.',
-    'البحث في السجلات القديمة خد مننا ساعات، لكن النتيجة كانت تستاهل كل تعب.',
-    'المفاجأة الحقيقية كانت إن الشخص اللي شكّينا فيه هو نفسه اللي حاول يحمينا.',
-    'القطار الأخير اتحرك من المحطة وسط الضباب، ومعاه بدأت رحلة المطاردة.',
-    'القهوة فضلت بردانة على الترابيزة لأن الكلام اللي اتقال شد انتباه الجميع.',
-    'تحت ضوء الفلاش، بان على المراية أثر كتابة قديمة بتظهر بس مع البخار.',
-    'المكالمة اللي جت من رقم مجهول حددت معاد ومكان ماحدش يعرفه غيرنا.',
-    'وصلنا للمكان المتفق عليه قبل المعاد بعشر دقايق عشان نراقب الوضع من بعيد.',
-    'العربية السودا وقفت قدام العمارة، ونزل منها شخص لابس معطف طويل.',
-    'تبادلنا الإشارات بالعين من غير ولا كلمة عشان ما نلفتش انتباه حد.',
-    'في اللحظة الحاسمة ظهر الدليل القاطع اللي قلب الموازين قدام الكل.',
-    'الاعتراضات بدأت تعلى في القاعة، لكن الوثائق كانت أقوى من أي إنكار.',
-    'المشهد في المستشفى كان مليان مشاعر متلخبطة بين الخوف والأمل.',
-    'أول ما المريض فتح عينيه، نطق باسم واحد بس حل اللغز كله.',
-    'ساعات الصمت اللي عشناها بعد الكشف ده خلت كل واحد يعيد حساباته.',
-    'الليل خلّص وخيوط الفجر بدأت تنور السما بلون أزرق هادي.',
-    'اجتمعنا على السطح وإحنا بنبص على المدينة اللي عاشت الليلة الطويلة دي.',
-    'كل الألغاز اللي كانت متفرقة اتجمعت أخيراً في صورة واحدة متكاملة.',
-    'الضحكة اللي طلعت من القلب بعد التعب حسّستنا إن الأزمة عدّت بسلام.',
-    'رجعنا المفاتيح والأمانات لأصحابها وسط فرحة ما تتوصفش بالكلام.',
-    'الشارع اللي كان ساكت ومخيف رجع تاني مليان حركة وأمان وحياة.',
-    'الذكريات الصعبة اتحولت لقوة بتفكرنا قد إيه قدرنا نعدّي المستحيل سوا.',
-    'وكل واحد فينا مشي في طريقه وهو مطمّن إن الحكاية خلصت بأعدل نهاية ممكنة.',
-  ];
-
-  const atmosphericBeats = [
-    'إحساس الترقب زاد مع كل دقيقة بتعدي والمشهد بيكبر قدام عينينا.',
-    'التفاصيل البصرية في اللقطة دي بتوضح حجم الصراع الداخلي اللي عايشه البطل.',
-    'تغيّر الإضاءة وزاوية التصوير خلّى اللحظة دي محفورة في الذاكرة.',
-    'رد فعل الشخصيات في التوقيت ده فتح باب لمرحلة جديدة تماماً في الأحداث.',
-    'الصوت المحيط ونبرة الكلام نقلوا المشاعر بصدق من غير ولا كلمة زيادة.',
-    'الانتقال السلس بين الحكي والصورة خلّى المتفرج يعيش جوه الحدث نفسه.',
-    'نبرة التحدي بانت بوضوح ومعاها اتحددت ملامح الخطوة الجاية.',
-    'الهدوء اللي سبق العاصفة ده كان علامة على إن الحسم قرب.',
-    'تركيز الكاميرا على الملامح وصّل التوتر من غير حاجة لشرح طويل.',
-    'تتابع الأحداث السريع شدّ الأعصاب ورفع سقف التوقعات للمشهد اللي بعده.',
-    'الحوار القصير المباشر كان أبلغ من أي خطبة طويلة في الموقف ده.',
-    'تداخل الظل والنور عطى اللقطة عمق درامي يشبه أفلام السينما الكبيرة.',
-    'حركة الإيد وتعبيرات العين كشفوا الحقيقة قبل ما اللسان ينطق بيها.',
-    'الإيقاع المتصاعد خلّى كل ثانية لها وزن وتأثير واضح على السرد.',
-    'التفصيلة الصغيرة دي ربطت خيوط القصة ببعض بشكل ذكي ومقنع.',
-    'نبرة الصوت الدافية قرّبت المسافة بين الراوي والجمهور من أول لحظة.',
-  ];
-
-  const generated: Array<{
-    type: string;
-    text: string;
-    tone: string;
-    visualPrompt: string;
-    durationSec: number;
-  }> = [];
-
-  for (let i = 0; i < targetSceneCount; i++) {
-    const isBroll = i % 3 === 1;
-    let sceneText: string;
-
-    if (i < userSentences.length) {
-      // Use each user-written sentence once without repeating it in later scenes
-      sceneText = userSentences[i];
-    } else if (i === targetSceneCount - 1) {
-      sceneText = `وفي ختام حكايتنا عن ${topicAnchor}، بتفضل العبرة الأهم هي إن الحقيقة مسيرها تبان مهما طال الوقت.`;
-    } else {
-      const idxOffset = i - userSentences.length;
-      const opener = stageOpeners[idxOffset % stageOpeners.length];
-      const beat = atmosphericBeats[idxOffset % atmosphericBeats.length];
-      sceneText = `${opener} ${beat}`;
-    }
-
-    generated.push({
-      type: isBroll ? 'broll' : 'narrator',
-      text: sceneText,
-      tone:
-        params.genre === 'رعب'
-          ? i % 4 === 2
-            ? 'بيهمس'
-            : 'رعب'
-          : params.genre === 'كوميدي'
-            ? 'بيضحك'
-            : i % 5 === 3
-              ? 'حزين'
-              : 'حماسي',
-      visualPrompt: isBroll
-        ? `مشهد سينمائي ${params.genre} يصور الحدث رقم ${i + 1}: ${sceneText.slice(0, 75)}`
-        : `الراوي يتفاعل بتعبيرات وجه معبّرة في المشهد ${i + 1}`,
-      durationSec: avgSec,
+      },
     });
+
+    parsed = JSON.parse(resp.text || '[]');
+  } catch {
+    throw new Error(
+      'تعذّر توليد سيناريو القصة بمحرك Gemini — تحقق من مفتاح Gemini في لوحة المالك (الأدمن) ومن اتصال الإنترنت، ثم حاول مرة أخرى.',
+    );
   }
-  return normalizeScenes(generated);
+
+  if (!Array.isArray(parsed) || parsed.length < minAcceptableScenes) {
+    throw new Error(
+      'محرك Gemini لم يُنتج مشاهد كافية لبناء القصة — حاول مرة أخرى، وإذا تكرر الأمر فراجع مفتاح Gemini في لوحة المالك (الأدمن).',
+    );
+  }
+
+  return normalizeScenes(
+    parsed as Array<{
+      type?: string;
+      text?: string;
+      tone?: string;
+      visualPrompt?: string;
+      durationSec?: number;
+    }>,
+  );
 }
 
 /**

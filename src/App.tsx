@@ -12,7 +12,12 @@ import { LoginScreen } from './components/LoginScreen';
 import { OfflineBanner, PWAInstallButton } from './components/PWAInstallButton';
 import { PublishingHub } from './components/PublishingHub';
 import { UpdateChecker } from './components/UpdateChecker';
-import { apiFetch, setAccessToken, tryRefreshSession } from './lib/api';
+import {
+  apiFetch,
+  clearRefreshToken,
+  setAccessToken,
+  tryRefreshSession,
+} from './lib/api';
 import { fmtDateTime } from './lib/format';
 import type { NotificationItem, ProjectItem, UserProfile } from './types';
 
@@ -68,6 +73,7 @@ export default function App() {
 
   const handleLogout = async () => {
     await apiFetch('/api/auth/logout', { method: 'POST' }).catch(() => {});
+    clearRefreshToken();
     setAccessToken(null);
     setRole('guest');
     setUser(null);

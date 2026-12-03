@@ -162,6 +162,10 @@ export function UpdateChecker() {
 
       // Download complete: drop the old build's caches and workers, then
       // reload straight into the new version.
+      // INVARIANT (v1.1.3): only Cache Storage and service-worker
+      // registrations are cleared here. localStorage (device id +
+      // persisted refresh token) and cookies are NEVER touched, so the
+      // activation login survives every in-app update.
       if ('caches' in window) {
         const keys = await caches.keys();
         await Promise.all(keys.map((k) => caches.delete(k)));

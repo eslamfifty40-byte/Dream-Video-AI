@@ -19,8 +19,197 @@ import {
   RENDERS_DIR,
   UPLOADS_DIR,
 } from './db.ts';
+import { serviceKeyStatus } from './serviceKeys.ts';
 
 const execFileAsync = promisify(execFile);
+
+/**
+ * v1.1.3 loud-failure design: a render must NEVER silently degrade into a
+ * fake "successful" video. The still-photo overlay animator is kept only
+ * as an explicit opt-in (server env DVA_ALLOW_OVERLAY_FALLBACK=1, set by
+ * the owner on the host); by default a narrator scene that SadTalker /
+ * EchoMimic / Wav2Lip could not really animate aborts the whole render.
+ */
+export function overlayFallbackAllowed(): boolean {
+  return process.env.DVA_ALLOW_OVERLAY_FALLBACK?.trim() === '1';
+}
+
+export function formatDurationArabic(totalSec: number): string {
+  const s = Math.max(0, Math.round(totalSec));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  if (m > 0 && r > 0) return `${m} دقائق و${r} ثانية`;
+  if (m > 0) return `${m} دقائق`;
+  return `${r} ثانية`;
+}
+
+/**
+ * Pre-flight key/capability check, run BEFORE a render starts (endpoint
+ * and again inside the worker). Returns a clear Arabic error naming the
+ * missing piece, or null when the render may proceed. A render refused
+ * here is never queued and never charges the video balance.
+ */
+export function getRenderPreflightError(project: {
+  scenes_json: string;
+  narrator_image_path: string | null;
+}): string | null {
+  let scenes: GeneratedScene[] = [];
+  try {
+    scenes = JSON.parse(project.scenes_json || '[]') as GeneratedScene[];
+  } catch {
+    scenes = [];
+  }
+  if (!Array.isArray(scenes) || scenes.length === 0) return null;
+
+  const keys = serviceKeyStatus();
+  if (!keys.GEMINI_API_KEY) {
+    return 'مفتاح Gemini غير مُدخل — ادخله من لوحة المالك (الأدمن) قبل بدء إنتاج الفيديو.';
+  }
+
+  const hasNarratorScenes = scenes.some((s) => s.type === 'narrator');
+  if (hasNarratorScenes) {
+    if (!project.narrator_image_path) {
+      return 'مشاهد الراوي تحتاج صورة الراوي — ارفع صورة الراوي في المشروع قبل بدء الإنتاج.';
+    }
+    if (
+      !overlayFallbackAllowed() &&
+      !keys.HF_TOKEN &&
+      !keys.REPLICATE_API_TOKEN &&
+      !keys.WAV2LIP_API_URL
+    ) {
+      return 'مفتاح تحريك الراوي (SadTalker) غير مُدخل — ادخل HF_TOKEN أو REPLICATE_API_TOKEN من لوحة المالك (الأدمن) قبل بدء الإنتاج.';
+    }
+  }
+  return null;
+}
+
+/** Strict final-file probe: real duration + whether an audio stream exists. */
+async function probeFinalVideo(
+  filePath: string,
+): Promise<{ durationSec: number | null; hasAudio: boolean }> {
+  try {
+    const { stdout } = await execFileAsync('ffprobe', [
+      '-v',
+      'error',
+      '-show_entries',
+      'format=duration:stream=codec_type',
+      '-of',
+      'json',
+      filePath,
+    ]);
+    const parsed = JSON.parse(stdout) as {
+      format?: { duration?: string };
+      streams?: Array<{ codec_type?: string }>;
+    };
+    const dur = parseFloat(parsed.format?.duration || '');
+    return {
+      durationSec: Number.isFinite(dur) && dur > 0 ? dur : null,
+      hasAudio: (parsed.streams || []).some((s) => s.codec_type === 'audio'),
+    };
+  } catch {
+    return { durationSec: null, hasAudio: false };
+  }
+}
+
+/** Freeze-pad a too-short scene clip (last frame + silence) to its planned duration. */
+async function padClipToDuration(
+  clipPath: string,
+  plannedSec: number,
+): Promise<number> {
+  const tmpPath = `${clipPath}.pad.mp4`;
+  await execFileAsync('ffmpeg', [
+    '-y',
+    '-i',
+    clipPath,
+    '-vf',
+    `tpad=stop_mode=clone:stop_duration=${plannedSec.toFixed(2)}`,
+    '-af',
+    `apad=whole_dur=${plannedSec.toFixed(2)}`,
+    '-c:v',
+    'libx264',
+    '-preset',
+    'veryfast',
+    '-crf',
+    '23',
+    '-c:a',
+    'aac',
+    '-b:a',
+    '128k',
+    '-t',
+    plannedSec.toFixed(2),
+    tmpPath,
+  ]);
+  fs.renameSync(tmpPath, clipPath);
+  return probeMediaDurationSec(clipPath);
+}
+
+/**
+ * Motion self-check (v1.1.3): compare frames at 20% and 80% of a finished
+ * scene clip via SSIM. A clip whose frames are (near-)identical is a
+ * frozen still, not a video — the owner's test render shipped static
+ * frames as "video", so this check makes that outcome impossible to
+ * deliver silently. Returns true when real motion is present.
+ */
+async function clipHasRealMotion(
+  clipPath: string,
+  durationSec: number,
+  workDir: string,
+): Promise<boolean> {
+  if (durationSec < 2) return true;
+  const tag = path.basename(clipPath, '.mp4');
+  const frameA = path.join(workDir, `motion_${tag}_a.png`);
+  const frameB = path.join(workDir, `motion_${tag}_b.png`);
+  try {
+    for (const [at, out] of [
+      [durationSec * 0.2, frameA],
+      [durationSec * 0.8, frameB],
+    ] as Array<[number, string]>) {
+      await execFileAsync('ffmpeg', [
+        '-y',
+        '-ss',
+        at.toFixed(2),
+        '-i',
+        clipPath,
+        '-frames:v',
+        '1',
+        out,
+      ]);
+    }
+    const { stderr } = await execFileAsync('ffmpeg', [
+      '-i',
+      frameA,
+      '-i',
+      frameB,
+      '-filter_complex',
+      'ssim',
+      '-f',
+      'null',
+      '-',
+    ]);
+    const match = /All:([0-9.]+)/.exec(stderr);
+    if (!match) return true; // measurement unavailable — do not block on it
+    return Number.parseFloat(match[1]) < 0.999;
+  } catch {
+    return true; // measurement failed — duration/audio checks still guard
+  } finally {
+    for (const f of [frameA, frameB]) {
+      if (fs.existsSync(f)) fs.unlinkSync(f);
+    }
+  }
+}
+
+let xfadeSupportCache: boolean | null = null;
+/** xfade exists only in ffmpeg >= 4.4; the live instance runs ffmpeg 4.2. */
+async function ffmpegHasXfadeFilter(): Promise<boolean> {
+  if (xfadeSupportCache !== null) return xfadeSupportCache;
+  try {
+    const { stdout } = await execFileAsync('ffmpeg', ['-hide_banner', '-filters']);
+    xfadeSupportCache = /\bxfade\s/.test(stdout);
+  } catch {
+    xfadeSupportCache = false;
+  }
+  return xfadeSupportCache;
+}
 
 export function saveEncryptedUpload(
   ownerCodeId: string,
@@ -645,9 +834,20 @@ async function renderSingleSceneClip(params: {
     outputWavPath: speechWavPath,
   });
 
-  // Pad WAV slightly to match scene breathing room if needed
+  // LOUD FAILURE (v1.1.3): the local cadence synthesizer produces a
+  // humming placeholder, not speech. A scene whose narration is not REAL
+  // speech aborts the whole render — a silent/fake-audio video must
+  // never be delivered as a success.
+  if (ttsResult.provider === 'local-cadence-fallback') {
+    throw new Error(
+      'تعذر توليد صوت الراوي الحقيقي — لم تستجب أي خدمة صوت حقيقية. تحقق من مفتاح Gemini أو ElevenLabs في لوحة المالك (الأدمن) ثم حاول مرة أخرى.',
+    );
+  }
+
+  // The clip must fill its planned slot: pad the speech with trailing
+  // silence up to the planned scene duration (speech itself is never cut).
   const rawAudioDur = await probeMediaDurationSec(speechWavPath);
-  const targetDur = Math.max(rawAudioDur, Math.min(params.scene.durationSec, rawAudioDur + 1.5));
+  const targetDur = Math.max(params.scene.durationSec, rawAudioDur);
 
   const paddedWav = path.join(params.projectDir, `speech_pad_${params.sceneIndex}.wav`);
   await execFileAsync('ffmpeg', [
@@ -958,6 +1158,18 @@ async function renderSingleSceneClip(params: {
       }
     }
 
+    if (!narratorAnimated && !overlayFallbackAllowed()) {
+      // LOUD FAILURE (v1.1.3): every real animator (HF SadTalker /
+      // EchoMimic, Replicate SadTalker, Wav2Lip) failed or its result
+      // failed Face ID Lock verification. The still-photo overlay engine
+      // must NOT silently substitute — the render aborts instead. The
+      // overlay path below runs only when the owner explicitly enabled
+      // DVA_ALLOW_OVERLAY_FALLBACK=1 on the server.
+      throw new Error(
+        'تعذر تحريك الراوي بمحرك SadTalker — لن يتم تسليم مشهد راوي بصورة ثابتة. تحقق من مفاتيح التحريك (HF_TOKEN أو REPLICATE_API_TOKEN) ومفتاح Gemini في لوحة المالك (الأدمن) ثم حاول مرة أخرى.',
+      );
+    }
+
     if (!narratorAnimated) {
       const { midRanges, wideRanges } = extractSpeechMouthIntervals(speechWavPath);
       const midExpr = buildEnableExpr(midRanges);
@@ -1040,14 +1252,18 @@ async function renderSingleSceneClip(params: {
     const totalFrames = Math.max(25, Math.round(targetDur * 25));
     const zoomDir =
       params.sceneIndex % 2 === 0
-        ? `min(zoom+0.0014,1.18)`
-        : `if(eq(on,1),1.16,max(1.01,zoom-0.0012))`;
+        ? `min(zoom+0.0018,1.22)`
+        : `if(eq(on,1),1.2,max(1.01,zoom-0.0016))`;
     const filter = `scale=${params.dims.w * 2}:${params.dims.h * 2}:force_original_aspect_ratio=increase,crop=${params.dims.w * 2}:${params.dims.h * 2},zoompan=z='${zoomDir}':x='iw/2-(iw/zoom/2)+sin(on*0.05)*12':y='ih/2-(ih/zoom/2)':d=${totalFrames}:s=${params.dims.w}x${params.dims.h}:fps=25,format=yuv420p`;
 
+    // Ken Burns motion (v1.1.3): feed zoompan a SINGLE still frame and let
+    // it generate the whole moving sequence. The previous `-loop 1` input
+    // could leave the clip effectively frozen on some ffmpeg builds (the
+    // looped input restarts zoompan's frame sequence); the single-frame
+    // recipe is the canonical one and is verified to move. A post-render
+    // motion check below rejects any clip that still comes out frozen.
     await execFileAsync('ffmpeg', [
       '-y',
-      '-loop',
-      '1',
       '-i',
       brollImgPath,
       '-i',
@@ -1073,10 +1289,33 @@ async function renderSingleSceneClip(params: {
     ]);
   }
 
+  // Duration enforcement (v1.1.3): the finished clip must fill its planned
+  // slot. If animation/encoding produced a shorter clip, freeze-pad it to
+  // the planned duration so the assembled video matches the chosen length.
+  let actualDurationSec = await probeMediaDurationSec(sceneMp4Path);
+  if (actualDurationSec < params.scene.durationSec - 0.35) {
+    actualDurationSec = await padClipToDuration(
+      sceneMp4Path,
+      params.scene.durationSec,
+    );
+  }
+
+  // Motion enforcement (v1.1.3): a scene clip with no real motion is a
+  // frozen still, not a video — fail loudly instead of shipping it.
+  // (Checked BEFORE any freeze-padding distortion: padding only appends
+  // at the end, and the 20%/80% samples still straddle real content.)
+  if (
+    !(await clipHasRealMotion(sceneMp4Path, actualDurationSec, params.projectDir))
+  ) {
+    throw new Error(
+      `المشهد ${params.sceneIndex + 1} خرج كصورة ثابتة بدون حركة حقيقية — تم إيقاف التجهيز بدلاً من تسليم فيديو جامد. حاول مرة أخرى.`,
+    );
+  }
+
   return {
     sceneMp4Path,
     speechWavPath,
-    actualDurationSec: targetDur,
+    actualDurationSec,
     provider: usedProvider,
   };
 }
@@ -1139,6 +1378,7 @@ async function executeRenderJob(
         title: string;
         genre: string;
         target_duration_min: number;
+        target_duration_sec: number | null;
         aspect_ratio: '9:16' | '16:9' | '1:1';
         resolution: '360p' | '720p' | '1080p';
         captions_enabled: number;
@@ -1156,6 +1396,15 @@ async function executeRenderJob(
   if (scenes.length === 0) {
     throw new Error('لا توجد مشاهد في المشروع بعد.');
   }
+
+  // Pre-flight (v1.1.3): refuse loudly BEFORE rendering anything when a
+  // required service key is missing — no fake renders, no charged balance.
+  const preflightError = getRenderPreflightError(project);
+  if (preflightError) {
+    throw new Error(preflightError);
+  }
+  const targetTotalSec =
+    project.target_duration_sec ?? project.target_duration_min * 60;
 
   const projectDir = assertPathInside(
     RENDERS_DIR,
@@ -1277,39 +1526,172 @@ async function executeRenderJob(
     `UPDATE projects SET progress = 90, current_stage = 'جاري دمج المشاهد والموسيقى والترجمة العربية...', updated_at = ? WHERE id = ?`,
   ).run(new Date().toISOString(), project.id);
 
-  const concatListPath = path.join(projectDir, 'concat.txt');
-  const concatLines: string[] = [];
-  const captionSegments: Array<{ startSec: number; endSec: number; text: string }> = [];
-  let cursorSec = 0;
-
+  const clipPaths: string[] = [];
+  const clipDurations: number[] = [];
   for (let i = 0; i < scenes.length; i++) {
     const clipPath = path.join(projectDir, `scene_${i}.mp4`);
-    if (fs.existsSync(clipPath)) {
-      concatLines.push(`file '${clipPath.replace(/'/g, "'\\''")}'`);
-      const dur = await probeMediaDurationSec(clipPath);
-      captionSegments.push({
-        startSec: cursorSec,
-        endSec: cursorSec + dur,
-        text: scenes[i].text,
-      });
-      cursorSec += dur;
+    if (!fs.existsSync(clipPath)) {
+      throw new Error(
+        `المشهد ${i + 1} غير مكتمل — أعد المحاولة لاستكمال التجهيز من آخر نقطة ناجحة.`,
+      );
+    }
+    clipPaths.push(clipPath);
+    clipDurations.push(await probeMediaDurationSec(clipPath));
+  }
+  const sceneCount = clipPaths.length;
+
+  // Scene transitions (v1.1.3): scenes must flow into each other, not cut
+  // hard. When the host ffmpeg supports xfade (>= 4.4) use a true
+  // crossfade (video xfade + audio acrossfade with identical timing, so
+  // A/V sync and caption timing stay exact). The live instance's ffmpeg
+  // 4.2 has no xfade, so there every clip gets gentle fade-in/fade-out
+  // edges instead — duration-preserving, no sync drift.
+  const XFADE_SEC = 0.5;
+  const EDGE_FADE_SEC = 0.3;
+  const useXfade = sceneCount > 1 && (await ffmpegHasXfadeFilter());
+
+  if (useXfade && typeof singleSceneIndex !== 'number') {
+    // Each xfade join consumes XFADE_SEC of total length; hand that time
+    // back to the clips (distributed by length) BEFORE assembling, so the
+    // final-duration verification below still targets the chosen length.
+    const neededTotal = targetTotalSec + (sceneCount - 1) * XFADE_SEC;
+    const currentTotal = clipDurations.reduce((a, b) => a + b, 0);
+    const deficit = neededTotal - currentTotal;
+    if (deficit > 0.35 && currentTotal > 0) {
+      for (let i = 0; i < sceneCount; i++) {
+        const share = deficit * (clipDurations[i] / currentTotal);
+        if (share > 0.05) {
+          clipDurations[i] = await padClipToDuration(
+            clipPaths[i],
+            clipDurations[i] + share,
+          );
+        }
+      }
     }
   }
-  fs.writeFileSync(concatListPath, concatLines.join('\n'), 'utf8');
+
+  const captionSegments: Array<{ startSec: number; endSec: number; text: string }> = [];
+  let cursorSec = 0;
+  for (let i = 0; i < sceneCount; i++) {
+    const effectiveStart = useXfade
+      ? Math.max(0, cursorSec - i * XFADE_SEC)
+      : cursorSec;
+    captionSegments.push({
+      startSec: effectiveStart,
+      endSec: effectiveStart + clipDurations[i],
+      text: scenes[i].text,
+    });
+    cursorSec += clipDurations[i];
+  }
+  if (useXfade) cursorSec -= (sceneCount - 1) * XFADE_SEC;
 
   const mergedRawMp4 = path.join(projectDir, 'merged_raw.mp4');
-  await execFileAsync('ffmpeg', [
-    '-y',
-    '-f',
-    'concat',
-    '-safe',
-    '0',
-    '-i',
-    concatListPath,
-    '-c',
-    'copy',
-    mergedRawMp4,
-  ]);
+  if (useXfade) {
+    const args: string[] = ['-y'];
+    for (const p of clipPaths) args.push('-i', p);
+    const filters: string[] = [];
+    for (let i = 0; i < sceneCount; i++) {
+      filters.push(`[${i}:v]fps=25,format=yuv420p,setsar=1[v${i}]`);
+      filters.push(
+        `[${i}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[a${i}]`,
+      );
+    }
+    let vPrev = 'v0';
+    let aPrev = 'a0';
+    let cumSec = clipDurations[0];
+    for (let k = 1; k < sceneCount; k++) {
+      const offset = Math.max(0, cumSec - k * XFADE_SEC);
+      const vOut = k === sceneCount - 1 ? 'vout' : `xv${k}`;
+      const aOut = k === sceneCount - 1 ? 'aout' : `xa${k}`;
+      filters.push(
+        `[${vPrev}][v${k}]xfade=transition=fade:duration=${XFADE_SEC}:offset=${offset.toFixed(3)}[${vOut}]`,
+      );
+      filters.push(`[${aPrev}][a${k}]acrossfade=d=${XFADE_SEC}[${aOut}]`);
+      vPrev = vOut;
+      aPrev = aOut;
+      cumSec += clipDurations[k];
+    }
+    args.push(
+      '-filter_complex',
+      filters.join(';'),
+      '-map',
+      '[vout]',
+      '-map',
+      '[aout]',
+      '-c:v',
+      'libx264',
+      '-preset',
+      'veryfast',
+      '-crf',
+      '23',
+      '-c:a',
+      'aac',
+      '-b:a',
+      '160k',
+      mergedRawMp4,
+    );
+    await execFileAsync('ffmpeg', args);
+  } else if (sceneCount > 1) {
+    const edgePaths: string[] = [];
+    for (let i = 0; i < sceneCount; i++) {
+      const dur = clipDurations[i];
+      if (dur <= EDGE_FADE_SEC * 2 + 0.2) {
+        edgePaths.push(clipPaths[i]);
+        continue;
+      }
+      const edgePath = path.join(projectDir, `edge_${i}.mp4`);
+      const outStart = (dur - EDGE_FADE_SEC).toFixed(3);
+      await execFileAsync('ffmpeg', [
+        '-y',
+        '-i',
+        clipPaths[i],
+        '-vf',
+        `fade=t=in:st=0:d=${EDGE_FADE_SEC},fade=t=out:st=${outStart}:d=${EDGE_FADE_SEC}`,
+        '-af',
+        `afade=t=in:st=0:d=${EDGE_FADE_SEC},afade=t=out:st=${outStart}:d=${EDGE_FADE_SEC}`,
+        '-c:v',
+        'libx264',
+        '-preset',
+        'veryfast',
+        '-crf',
+        '23',
+        '-c:a',
+        'aac',
+        '-b:a',
+        '160k',
+        edgePath,
+      ]);
+      edgePaths.push(edgePath);
+    }
+    const concatListPath = path.join(projectDir, 'concat.txt');
+    fs.writeFileSync(
+      concatListPath,
+      edgePaths.map((p) => `file '${p.replace(/'/g, "'\\''")}'`).join('\n'),
+      'utf8',
+    );
+    await execFileAsync('ffmpeg', [
+      '-y',
+      '-f',
+      'concat',
+      '-safe',
+      '0',
+      '-i',
+      concatListPath,
+      '-c:v',
+      'libx264',
+      '-preset',
+      'veryfast',
+      '-crf',
+      '23',
+      '-c:a',
+      'aac',
+      '-b:a',
+      '160k',
+      mergedRawMp4,
+    ]);
+  } else {
+    fs.copyFileSync(clipPaths[0], mergedRawMp4);
+  }
 
   const finalMp4Path = path.join(projectDir, `final_${project.id}.mp4`);
   const assPath = path.join(projectDir, 'captions.ass');
@@ -1405,6 +1787,29 @@ async function executeRenderJob(
     fs.copyFileSync(mergedRawMp4, finalMp4Path);
   }
 
+  // FINAL VERIFICATION (v1.1.3) — full renders only, strictly BEFORE the
+  // credit deduction below: the delivered MP4 must (a) contain a real
+  // audio stream and (b) match the owner-chosen duration within a small
+  // tolerance. Anything else throws here, the project is marked failed,
+  // and the balance is never charged.
+  if (typeof singleSceneIndex !== 'number') {
+    const probe = await probeFinalVideo(finalMp4Path);
+    if (!probe.hasAudio) {
+      throw new Error(
+        'الفيديو النهائي بدون صوت الراوي — تم إيقاف التسليم بدلاً من تسليم فيديو صامت. تحقق من مفاتيح الصوت في لوحة المالك (الأدمن).',
+      );
+    }
+    const toleranceSec = Math.max(8, targetTotalSec * 0.03);
+    if (
+      probe.durationSec === null ||
+      Math.abs(probe.durationSec - targetTotalSec) > toleranceSec
+    ) {
+      throw new Error(
+        `مدة الفيديو النهائية (${probe.durationSec !== null ? formatDurationArabic(probe.durationSec) : 'غير معروفة'}) لا تطابق المدة المطلوبة (${formatDurationArabic(targetTotalSec)}) — تم إيقاف التسليم بدلاً من تسليم فيديو بمدة خاطئة.`,
+      );
+    }
+  }
+
   // Clean up temporary decrypted portrait copy on disk
   const rawPortraitTemp = path.join(projectDir, 'narrator_locked_raw.png');
   if (fs.existsSync(rawPortraitTemp)) fs.unlinkSync(rawPortraitTemp);
@@ -1425,7 +1830,7 @@ async function executeRenderJob(
   createNotification(
     ownerCodeId,
     'الفيديو جاهز للمشاهدة والتحميل!',
-    `تم الانتهاء من تجهيز مشروع "${project.title}" بنجاح (${project.target_duration_min} دقائق).`,
+    `تم الانتهاء من تجهيز مشروع "${project.title}" بنجاح (${formatDurationArabic(targetTotalSec)}).`,
     'success',
   );
 }

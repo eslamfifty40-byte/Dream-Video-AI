@@ -156,6 +156,21 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_notifications_owner ON notifications(owner_code_id);
 `);
 
+// Migration (v1.1.3): free-form video duration in exact seconds.
+// The owner picks any length (minutes + seconds, 30s..30min), so projects
+// carry target_duration_sec alongside the legacy whole-minutes column.
+{
+  const cols = db
+    .prepare('PRAGMA table_info(projects)')
+    .all() as Array<{ name: string }>;
+  if (!cols.some((c) => c.name === 'target_duration_sec')) {
+    db.exec('ALTER TABLE projects ADD COLUMN target_duration_sec INTEGER');
+    db.exec(
+      'UPDATE projects SET target_duration_sec = target_duration_min * 60 WHERE target_duration_sec IS NULL',
+    );
+  }
+}
+
 export function getAppSetting(key: string): string | null {
   const row = db
     .prepare('SELECT value FROM app_settings WHERE key = ?')

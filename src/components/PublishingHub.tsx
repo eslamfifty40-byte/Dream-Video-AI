@@ -8,7 +8,7 @@ import {
 } from 'lucide-react';
 import React, { useCallback, useEffect, useState } from 'react';
 import { apiFetch } from '../lib/api';
-import { fmtDateTime } from '../lib/format';
+import { fmtDateTime, formatDurationSec } from '../lib/format';
 import type { ProjectItem, ScheduledPostItem } from '../types';
 
 interface PublishingHubProps {
@@ -329,7 +329,11 @@ export const PublishingHub: React.FC<PublishingHubProps> = ({ projects }) => {
                 ) : (
                   completedProjects.map((p) => (
                     <option key={p.id} value={p.id}>
-                      {p.title} ({p.target_duration_min} دقائق · {p.aspect_ratio})
+                      {p.title} (
+                      {formatDurationSec(
+                        p.target_duration_sec ?? p.target_duration_min * 60,
+                      )}{' '}
+                      · {p.aspect_ratio})
                     </option>
                   ))
                 )}
