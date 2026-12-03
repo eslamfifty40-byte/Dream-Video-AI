@@ -650,8 +650,11 @@ async function hfReadQueueStream(
  * 2026-12-03; on a 404 from the plain call path, retry once against
  * /gradio_api/call/v2/predict), stream the result from
  * /gradio_api/call/predict/<event_id> (SSE, read by the shared
- * hfReadQueueStream), then download the result video from .video.url
- * or /gradio_api/file/<.video.path>.
+ * hfReadQueueStream), then download the result video trying the
+ * root /file/<.video.path> route first, then .video.url verbatim,
+ * then /gradio_api/file/<.video.path> (v1.2.5: the /gradio_api file
+ * route is path-policy-blocked on this Space — 403 — while the root
+ * file route serves the bytes, both probed live 2026-12-03).
  */
 async function hfSadTalkerApiAnimate(params: {
   token: string;
@@ -778,26 +781,51 @@ async function hfSadTalkerApiAnimate(params: {
     | undefined;
   const videoRef = out?.video;
   if (!videoRef) return null;
-  const outUrl =
-    videoRef.url ||
-    (videoRef.path
-      ? `${base}/gradio_api/file/${videoRef.path.replace(/^\//, '')}`
-      : null);
-  if (!outUrl) return null;
-  const videoRes = await fetch(outUrl, {
-    headers: hfAuthHeaders(params.token),
-    signal: AbortSignal.timeout(Math.min(30000, remain())),
-  });
-  if (!videoRes.ok) {
-    const errBody = await videoRes.text().catch(() => '');
-    logProviderError(
-      'hf sadtalker-api result download',
-      new Error(`HTTP ${videoRes.status} body: ${errBody.slice(0, 300)}`),
-    );
-    return null;
+  // Download routes, tried in order (v1.2.5): on this Space the ROOT
+  // /file/<path> route serves the result (proven live 2026-12-03:
+  // 200, full video bytes), while /gradio_api/file/<path> — and the
+  // payload .url, which points at it — are path-policy-blocked
+  // (403 "File not allowed"). Root route first, .url and the
+  // /gradio_api route kept as fallbacks.
+  const cleanPath = videoRef.path?.replace(/^\//, '');
+  const candidates: { route: string; url: string }[] = [];
+  if (cleanPath)
+    candidates.push({ route: '/file/<path>', url: `${base}/file/${cleanPath}` });
+  if (videoRef.url)
+    candidates.push({ route: 'payload-url', url: videoRef.url });
+  if (cleanPath)
+    candidates.push({
+      route: '/gradio_api/file/<path>',
+      url: `${base}/gradio_api/file/${cleanPath}`,
+    });
+  if (!candidates.length) return null;
+  let buf: Buffer | null = null;
+  for (const cand of candidates) {
+    const videoRes = await fetch(cand.url, {
+      headers: hfAuthHeaders(params.token),
+      signal: AbortSignal.timeout(Math.min(30000, remain())),
+    });
+    if (!videoRes.ok) {
+      const errBody = await videoRes.text().catch(() => '');
+      logProviderError(
+        `hf sadtalker-api result download (${cand.route})`,
+        new Error(`HTTP ${videoRes.status} body: ${errBody.slice(0, 300)}`),
+      );
+      continue;
+    }
+    const b = Buffer.from(await videoRes.arrayBuffer());
+    if (b.length <= 10000) {
+      logProviderError(
+        `hf sadtalker-api result download (${cand.route})`,
+        new Error(`suspiciously small result: ${b.length} bytes`),
+      );
+      continue;
+    }
+    console.log(`[animator] sadtalker-api download via ${cand.route}`);
+    buf = b;
+    break;
   }
-  const buf = Buffer.from(await videoRes.arrayBuffer());
-  if (buf.length <= 10000) return null;
+  if (!buf) return null;
   console.log(
     `[animator] sadtalker-api ok via ${usedJoinPath} in ${Math.round((Date.now() - startedAt) / 1000)}s`,
   );
@@ -1017,19 +1045,39 @@ async function hfEchoMimicAnimate(params: {
   const data = await hfReadQueueStream(streamRes, params.deadline, 'echomimic');
   const out = data?.[0] as { path?: string; url?: string } | undefined;
   if (!out) return null;
-  const outUrl =
-    out.url || (out.path ? `${base}/gradio_api/file/${out.path}` : null);
-  if (!outUrl) return null;
-  const videoRes = await fetch(outUrl, {
-    headers: hfAuthHeaders(params.token),
-    signal: AbortSignal.timeout(Math.min(30000, remain())),
-  });
-  if (!videoRes.ok) {
-    logProviderError('hf echomimic result download', new Error(`HTTP ${videoRes.status}`));
-    return null;
+  // Same download-route order as the SadTalker-API path (v1.2.5):
+  // root /file/<path> first, then the payload .url verbatim, then
+  // /gradio_api/file/<path>.
+  const cleanPath = out.path?.replace(/^\//, '');
+  const candidates: { route: string; url: string }[] = [];
+  if (cleanPath)
+    candidates.push({ route: '/file/<path>', url: `${base}/file/${cleanPath}` });
+  if (out.url) candidates.push({ route: 'payload-url', url: out.url });
+  if (cleanPath)
+    candidates.push({
+      route: '/gradio_api/file/<path>',
+      url: `${base}/gradio_api/file/${cleanPath}`,
+    });
+  for (const cand of candidates) {
+    const videoRes = await fetch(cand.url, {
+      headers: hfAuthHeaders(params.token),
+      signal: AbortSignal.timeout(Math.min(30000, remain())),
+    });
+    if (!videoRes.ok) {
+      const errBody = await videoRes.text().catch(() => '');
+      logProviderError(
+        `hf echomimic result download (${cand.route})`,
+        new Error(`HTTP ${videoRes.status} body: ${errBody.slice(0, 300)}`),
+      );
+      continue;
+    }
+    const buf = Buffer.from(await videoRes.arrayBuffer());
+    if (buf.length > 10000) {
+      console.log(`[animator] echomimic download via ${cand.route}`);
+      return buf;
+    }
   }
-  const buf = Buffer.from(await videoRes.arrayBuffer());
-  return buf.length > 10000 ? buf : null;
+  return null;
 }
 
 /**
