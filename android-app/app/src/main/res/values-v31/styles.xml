@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Android 12+ system splash: keep the background, hide the icon
+         (transparent animated icon) so the app opens with no icon splash,
+         per the owner's standing no-splash rule. -->
+    <style name="AppTheme" parent="@android:style/Theme.NoTitleBar">
+        <item name="android:windowBackground">#07060B</item>
+        <item name="android:statusBarColor">#07060B</item>
+        <item name="android:navigationBarColor">#07060B</item>
+        <item name="android:windowSplashScreenBackground">#07060B</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/splash_transparent</item>
+        <item name="android:windowSplashScreenAnimationDuration">1</item>
+    </style>
+</resources>

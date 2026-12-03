@@ -82,18 +82,10 @@ export default function App() {
   const unreadCount = notifications.filter((n) => n.is_read === 0).length;
 
   if (booting) {
-    return (
-      <div className="flex min-h-screen flex-col items-center justify-center bg-[#07060B] text-white">
-        <img
-          src={LOGO_SRC}
-          alt="Dream Video AI"
-          className="h-20 w-20 rounded-2xl border border-amber-500/40 object-cover"
-        />
-        <p className="mt-4 font-display text-sm font-semibold text-purple-200">
-          جاري تحميل Dream Video AI...
-        </p>
-      </div>
-    );
+    // Owner rule: the app opens straight in — NO splash screen, no logo
+    // icon, no loading text. Just the app's own background until the
+    // first real screen is ready.
+    return <div className="min-h-screen bg-[#07060B]" />;
   }
 
   if (role === 'guest') {

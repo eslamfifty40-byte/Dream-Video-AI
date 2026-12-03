@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Owner rule: no splash, no icon on open — the window starts on the
+         app's own dark background and the content appears directly. -->
+    <style name="AppTheme" parent="@android:style/Theme.NoTitleBar">
+        <item name="android:windowBackground">#07060B</item>
+        <item name="android:statusBarColor">#07060B</item>
+        <item name="android:navigationBarColor">#07060B</item>
+    </style>
+</resources>
