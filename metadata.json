@@ -1,0 +1,6 @@
+{
+  "name": "Dream Video AI — فيديوهات من الخيال بالذكاء الاصطناعي",
+  "description": "منصة صناعة فيديوهات كاملة حتى 10 دقائق باللهجة المصرية مع تثبيت ملامح الوجه ومزامنة الشفايف واستوديو الأصوات والنشر التلقائي.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

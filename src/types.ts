@@ -1,0 +1,145 @@
+export type VoiceTone =
+  | 'هادي'
+  | 'رعب'
+  | 'حماسي'
+  | 'حزين'
+  | 'بيهمس'
+  | 'بيضحك'
+  | 'بيصرخ';
+
+export interface BuiltinVoice {
+  id: string;
+  name: string;
+  roleLabel: string;
+  category: 'رجل' | 'ست' | 'طفل' | 'راوي' | 'رعب';
+  description: string;
+  avatarTheme: string;
+  gender: 'male' | 'female' | 'child';
+}
+
+export interface CustomVoice {
+  id: string;
+  ownerCodeId: string;
+  name: string;
+  category: string;
+  mimeType: string;
+  durationSec: number;
+  voiceProfile: {
+    prebuiltVoice: string;
+    pitchFactor: number;
+    styleDescription: string;
+    timbreNotes: string;
+  };
+  createdAt: string;
+}
+
+export interface SceneItem {
+  id: string;
+  order: number;
+  type: 'narrator' | 'broll';
+  text: string;
+  tone: VoiceTone;
+  voiceId: string;
+  visualPrompt: string;
+  imageUrl?: string;
+  durationSec: number;
+  status: 'pending' | 'rendering' | 'done' | 'failed';
+  usedProvider?: string;
+}
+
+export interface FaceLockProfile {
+  identityHash: string;
+  faceDescription: string;
+  skinToneHex: string;
+  landmarks: {
+    faceBox: { x: number; y: number; w: number; h: number };
+    leftEye: { x: number; y: number };
+    rightEye: { x: number; y: number };
+    noseTip: { x: number; y: number };
+    mouthCenter: { x: number; y: number };
+    mouthWidth: number;
+  };
+}
+
+export interface ProjectItem {
+  id: string;
+  title: string;
+  genre: string;
+  target_duration_min: 5 | 7 | 10;
+  aspect_ratio: '9:16' | '16:9' | '1:1';
+  resolution: '360p' | '720p' | '1080p';
+  captionsEnabled: boolean;
+  musicEnabled: boolean;
+  story_text: string;
+  hasNarratorImage: boolean;
+  faceLock: FaceLockProfile | null;
+  scenes: SceneItem[];
+  status: 'draft' | 'rendering' | 'completed' | 'failed';
+  progress: number;
+  current_stage: string;
+  last_completed_scene_index: number;
+  hasOutputVideo: boolean;
+  error_message: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface UserProfile {
+  id: string;
+  label: string;
+  maxCredits: number;
+  usedCredits: number;
+  remainingCredits: number;
+  expiresAt: string | null;
+}
+
+export interface NotificationItem {
+  id: string;
+  title: string;
+  message: string;
+  type: 'success' | 'error' | 'info';
+  is_read: number;
+  created_at: string;
+}
+
+export interface AdminCodeRow {
+  id: string;
+  code_prefix: string;
+  label: string;
+  is_active: number;
+  expires_at: string | null;
+  max_credits: number;
+  used_credits: number;
+  device_bound: number;
+  device_label: string | null;
+  failed_attempts: number;
+  locked_until: string | null;
+  created_at: string;
+  last_login_at: string | null;
+}
+
+export interface AuditLogRow {
+  id: string;
+  event_type: string;
+  code_prefix: string | null;
+  label: string | null;
+  ip_address: string | null;
+  device_info: string | null;
+  status: string;
+  reason: string | null;
+  created_at: string;
+}
+
+export interface ScheduledPostItem {
+  id: string;
+  project_id: string;
+  platform: 'youtube' | 'tiktok';
+  title: string;
+  description: string;
+  hashtags: string;
+  scheduled_at: string;
+  status: 'scheduled' | 'publishing' | 'published' | 'failed';
+  published_url: string | null;
+  error_message: string | null;
+  created_at: string;
+}

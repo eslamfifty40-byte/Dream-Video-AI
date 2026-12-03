@@ -1,0 +1,444 @@
+import {
+  Check,
+  Copy,
+  KeyRound,
+  LogOut,
+  Plus,
+  RefreshCw,
+  ShieldAlert,
+  Smartphone,
+  Trash2,
+  Unlock,
+} from 'lucide-react';
+import React, { useCallback, useEffect, useState } from 'react';
+import { apiFetch } from '../lib/api';
+import type { AdminCodeRow, AuditLogRow } from '../types';
+
+interface AdminDashboardProps {
+  onLogout: () => void;
+}
+
+export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onLogout }) => {
+  const [codes, setCodes] = useState<AdminCodeRow[]>([]);
+  const [logs, setLogs] = useState<AuditLogRow[]>([]);
+  const [tab, setTab] = useState<'codes' | 'logs'>('codes');
+  const [label, setLabel] = useState('');
+  const [expiryDays, setExpiryDays] = useState(30);
+  const [maxCredits, setMaxCredits] = useState(25);
+  const [creating, setCreating] = useState(false);
+  const [newlyGeneratedCode, setNewlyGeneratedCode] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const loadData = useCallback(async () => {
+    try {
+      const [cRes, lRes] = await Promise.all([
+        apiFetch<{ codes: AdminCodeRow[] }>('/api/admin/codes'),
+        apiFetch<{ logs: AuditLogRow[] }>('/api/admin/logs'),
+      ]);
+      setCodes(cRes.codes);
+      setLogs(lRes.logs);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'تعذر تحميل بيانات الإدارة.');
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadData();
+  }, [loadData]);
+
+  const handleGenerateCode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!label.trim()) {
+      setError('اكتب اسم العميل أو المشترك أولاً.');
+      return;
+    }
+    setError(null);
+    setCreating(true);
+    try {
+      const res = await apiFetch<{
+        code: { plainCode: string };
+      }>('/api/admin/codes', {
+        method: 'POST',
+        body: JSON.stringify({ label: label.trim(), expiryDays, maxCredits }),
+      });
+      setNewlyGeneratedCode(res.code.plainCode);
+      setLabel('');
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'تعذر توليد الكود.');
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const handleUpdateCode = async (
+    id: string,
+    payload: {
+      isActive?: boolean;
+      resetDevice?: boolean;
+      unlock?: boolean;
+      addCredits?: number;
+    },
+  ) => {
+    try {
+      await apiFetch(`/api/admin/codes/${id}`, {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      });
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'فشل تحديث الكود.');
+    }
+  };
+
+  const handleDeleteCode = async (id: string) => {
+    try {
+      await apiFetch(`/api/admin/codes/${id}`, { method: 'DELETE' });
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'فشل حذف الكود.');
+    }
+  };
+
+  const copyCode = async () => {
+    if (!newlyGeneratedCode) return;
+    await navigator.clipboard.writeText(newlyGeneratedCode);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 2000);
+  };
+
+  return (
+    <div className="min-h-screen bg-[#07060B] text-[#F5F3FF]">
+      <header className="border-b border-white/10 bg-[#100E18]">
+        <div className="mx-auto flex max-w-6xl items-center justify-between gap-6 px-6 py-4">
+          <div className="flex items-center gap-3 whitespace-nowrap shrink-0">
+            <img
+              src="/assets/aistudio/file_000000007f3c8210ad2824a7f00f9e20_2d6fe531.png"
+              alt="Dream Video AI"
+              className="h-9 w-9 rounded-lg object-cover border border-amber-500/40"
+            />
+            <span className="font-display text-lg font-bold text-white">
+              لوحة تحكم المالك — Dream Video AI
+            </span>
+          </div>
+
+          <div className="flex items-center gap-3 shrink-0">
+            <button
+              type="button"
+              onClick={loadData}
+              className="flex min-h-[40px] items-center gap-1.5 rounded-lg border border-white/10 px-3 py-1.5 text-xs font-medium text-zinc-300 hover:bg-white/5 whitespace-nowrap"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              تحديث
+            </button>
+            <button
+              type="button"
+              onClick={onLogout}
+              className="flex min-h-[40px] items-center gap-1.5 rounded-lg bg-red-500/15 border border-red-500/30 px-3 py-1.5 text-xs font-semibold text-red-200 hover:bg-red-500/25 whitespace-nowrap"
+            >
+              <LogOut className="h-3.5 w-3.5" />
+              خروج
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <main className="mx-auto max-w-6xl space-y-8 px-6 py-8">
+        {error && (
+          <div className="rounded-xl border border-red-500/40 bg-red-950/40 px-4 py-3 text-sm text-red-200">
+            {error}
+          </div>
+        )}
+
+        <section className="rounded-2xl border border-white/10 bg-[#100E18] p-6">
+          <h2 className="font-display text-lg font-bold text-white">
+            توليد كود تفعيل جديد (مستخدم واحد · جهاز واحد)
+          </h2>
+          <form
+            onSubmit={handleGenerateCode}
+            className="mt-4 grid gap-4 md:grid-cols-4 md:items-end"
+          >
+            <div>
+              <label className="block text-xs font-medium text-zinc-300">
+                اسم المشترك / العميل
+              </label>
+              <input
+                type="text"
+                value={label}
+                onChange={(e) => setLabel(e.target.value)}
+                placeholder="مثال: أحمد مصطفى"
+                className="mt-1.5 w-full min-h-[44px] rounded-xl border border-white/15 bg-[#07060B] px-3.5 text-sm text-white focus:border-amber-500 focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-zinc-300">
+                مدة الصلاحية
+              </label>
+              <select
+                value={expiryDays}
+                onChange={(e) => setExpiryDays(Number(e.target.value))}
+                className="mt-1.5 w-full min-h-[44px] rounded-xl border border-white/15 bg-[#07060B] px-3 text-sm text-white focus:border-amber-500 focus:outline-none"
+              >
+                <option value={7}>7 أيام</option>
+                <option value={30}>30 يوم (شهر)</option>
+                <option value={90}>90 يوم (3 شهور)</option>
+                <option value={365}>365 يوم (سنة)</option>
+                <option value={0}>مفتوح (بلا انتهاء)</option>
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-zinc-300">
+                رصيد الفيديوهات (عدّاد الاستخدام)
+              </label>
+              <input
+                type="number"
+                min={1}
+                max={1000}
+                value={maxCredits}
+                onChange={(e) => setMaxCredits(Number(e.target.value))}
+                className="mt-1.5 w-full min-h-[44px] rounded-xl border border-white/15 bg-[#07060B] px-3.5 font-mono-num text-sm text-white focus:border-amber-500 focus:outline-none"
+              />
+            </div>
+
+            <button
+              type="submit"
+              disabled={creating}
+              className="flex min-h-[44px] items-center justify-center gap-2 rounded-xl bg-amber-500 px-4 py-2.5 text-sm font-bold text-black hover:bg-amber-400 disabled:opacity-50 whitespace-nowrap"
+            >
+              <Plus className="h-4 w-4" />
+              {creating ? 'جاري التوليد...' : 'توليد كود جديد'}
+            </button>
+          </form>
+
+          {newlyGeneratedCode && (
+            <div className="mt-5 flex flex-wrap items-center justify-between gap-4 rounded-xl border border-amber-500/40 bg-amber-500/10 p-4">
+              <div>
+                <p className="text-xs font-medium text-amber-200">
+                  احفظ هذا الكود وأرسله للمستخدم — لن يظهر مرة أخرى كاملاً لأسباب التشفير:
+                </p>
+                <p
+                  dir="ltr"
+                  className="mt-1 font-mono-num text-xl font-bold tracking-wider text-white"
+                >
+                  {newlyGeneratedCode}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={copyCode}
+                className="flex min-h-[44px] items-center gap-2 rounded-xl bg-amber-500 px-4 py-2 text-xs font-bold text-black hover:bg-amber-400 whitespace-nowrap"
+              >
+                {copied ? <Check className="h-4 w-4" /> : <Copy className="h-4 w-4" />}
+                {copied ? 'تم النسخ' : 'نسخ الكود'}
+              </button>
+            </div>
+          )}
+        </section>
+
+        <section>
+          <div className="mb-4 flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setTab('codes')}
+              className={`min-h-[40px] rounded-lg px-4 py-2 text-sm font-semibold transition whitespace-nowrap ${
+                tab === 'codes'
+                  ? 'bg-purple-600 text-white'
+                  : 'bg-[#100E18] text-zinc-400 hover:text-white'
+              }`}
+            >
+              أكواد التفعيل ({codes.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setTab('logs')}
+              className={`min-h-[40px] rounded-lg px-4 py-2 text-sm font-semibold transition whitespace-nowrap ${
+                tab === 'logs'
+                  ? 'bg-purple-600 text-white'
+                  : 'bg-[#100E18] text-zinc-400 hover:text-white'
+              }`}
+            >
+              سجل الدخول والأمان ({logs.length})
+            </button>
+          </div>
+
+          {tab === 'codes' ? (
+            <div className="overflow-x-auto rounded-2xl border border-white/10 bg-[#100E18]">
+              <table className="w-full text-right text-sm">
+                <thead className="border-b border-white/10 text-xs text-zinc-400">
+                  <tr>
+                    <th className="px-4 py-3 font-medium">المشترك</th>
+                    <th className="px-4 py-3 font-medium">بداية الكود</th>
+                    <th className="px-4 py-3 font-medium">الجهاز</th>
+                    <th className="px-4 py-3 font-medium">الرصيد</th>
+                    <th className="px-4 py-3 font-medium">الانتهاء</th>
+                    <th className="px-4 py-3 font-medium">الحالة</th>
+                    <th className="px-4 py-3 font-medium">تحكم فوري</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-white/5">
+                  {codes.length === 0 ? (
+                    <tr>
+                      <td colSpan={7} className="px-4 py-8 text-center text-zinc-500">
+                        لا توجد أكواد بعد. ولّد أول كود من الأعلى.
+                      </td>
+                    </tr>
+                  ) : (
+                    codes.map((c) => (
+                      <tr key={c.id} className="hover:bg-white/[0.02]">
+                        <td className="px-4 py-3 font-medium text-white">
+                          {c.label}
+                        </td>
+                        <td
+                          dir="ltr"
+                          className="px-4 py-3 font-mono-num text-xs text-purple-300 text-right"
+                        >
+                          {c.code_prefix}••••
+                        </td>
+                        <td className="px-4 py-3 text-xs text-zinc-300">
+                          {c.device_bound ? 'مربوط بجهاز' : 'بانتظار التفعيل'}
+                        </td>
+                        <td className="px-4 py-3 font-mono-num text-xs text-amber-300">
+                          {c.max_credits - c.used_credits} / {c.max_credits}
+                        </td>
+                        <td className="px-4 py-3 font-mono-num text-xs text-zinc-400">
+                          {c.expires_at
+                            ? new Date(c.expires_at).toLocaleDateString('ar-EG')
+                            : 'مفتوح'}
+                        </td>
+                        <td className="px-4 py-3 text-xs">
+                          {c.locked_until && new Date(c.locked_until) > new Date() ? (
+                            <span className="text-red-400 font-semibold">مقفول مؤقتاً</span>
+                          ) : c.is_active ? (
+                            <span className="text-emerald-400 font-semibold">فعّال</span>
+                          ) : (
+                            <span className="text-zinc-500 font-semibold">موقوف</span>
+                          )}
+                        </td>
+                        <td className="px-4 py-3">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleUpdateCode(c.id, { isActive: !c.is_active })
+                              }
+                              className="min-h-[34px] rounded-lg border border-white/10 px-2.5 py-1 text-xs text-zinc-200 hover:bg-white/10 whitespace-nowrap"
+                            >
+                              {c.is_active ? 'إيقاف فوري' : 'تفعيل'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleUpdateCode(c.id, { resetDevice: true })
+                              }
+                              title="فك ربط الجهاز"
+                              className="flex min-h-[34px] items-center gap-1 rounded-lg border border-white/10 px-2.5 py-1 text-xs text-purple-300 hover:bg-purple-500/15 whitespace-nowrap"
+                            >
+                              <Smartphone className="h-3.5 w-3.5" />
+                              فك الجهاز
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleUpdateCode(c.id, { addCredits: 10 })
+                              }
+                              className="min-h-[34px] rounded-lg border border-amber-500/30 px-2.5 py-1 text-xs text-amber-300 hover:bg-amber-500/15 whitespace-nowrap"
+                            >
+                              +10 رصيد
+                            </button>
+                            {c.locked_until && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleUpdateCode(c.id, { unlock: true })
+                                }
+                                className="flex min-h-[34px] items-center gap-1 rounded-lg border border-emerald-500/30 px-2.5 py-1 text-xs text-emerald-300 hover:bg-emerald-500/15 whitespace-nowrap"
+                              >
+                                <Unlock className="h-3.5 w-3.5" />
+                                فك القفل
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteCode(c.id)}
+                              className="flex min-h-[34px] min-w-[34px] items-center justify-center rounded-lg border border-red-500/20 text-red-400 hover:bg-red-500/15"
+                              aria-label="حذف الكود"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          ) : (
+            <div className="overflow-x-auto rounded-2xl border border-white/10 bg-[#100E18]">
+              <table className="w-full text-right text-sm">
+                <thead className="border-b border-white/10 text-xs text-zinc-400">
+                  <tr>
+                    <th className="px-4 py-3 font-medium">الوقت</th>
+                    <th className="px-4 py-3 font-medium">النوع</th>
+                    <th className="px-4 py-3 font-medium">الكود / المستخدم</th>
+                    <th className="px-4 py-3 font-medium">IP</th>
+                    <th className="px-4 py-3 font-medium">الحالة</th>
+                    <th className="px-4 py-3 font-medium">التفاصيل</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-white/5">
+                  {logs.map((log) => (
+                    <tr key={log.id} className="hover:bg-white/[0.02]">
+                      <td className="px-4 py-3 font-mono-num text-xs text-zinc-400">
+                        {new Date(log.created_at).toLocaleString('ar-EG')}
+                      </td>
+                      <td className="px-4 py-3 text-xs text-zinc-200">
+                        {log.event_type === 'admin_login' ? (
+                          <span className="inline-flex items-center gap-1 text-amber-300">
+                            <ShieldAlert className="h-3.5 w-3.5" />
+                            دخول المالك
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 text-purple-300">
+                            <KeyRound className="h-3.5 w-3.5" />
+                            دخول بكود
+                          </span>
+                        )}
+                      </td>
+                      <td className="px-4 py-3 text-xs text-white">
+                        {log.label || log.code_prefix || '—'}
+                      </td>
+                      <td
+                        dir="ltr"
+                        className="px-4 py-3 font-mono-num text-xs text-zinc-400 text-right"
+                      >
+                        {log.ip_address || '—'}
+                      </td>
+                      <td className="px-4 py-3 text-xs">
+                        <span
+                          className={
+                            log.status === 'success'
+                              ? 'text-emerald-400 font-semibold'
+                              : 'text-red-400 font-semibold'
+                          }
+                        >
+                          {log.status === 'success' ? 'ناجح' : 'مرفوض'}
+                        </span>
+                      </td>
+                      <td className="px-4 py-3 text-xs text-zinc-400">
+                        {log.reason || 'دخول مصرح به'}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+      </main>
+    </div>
+  );
+};
