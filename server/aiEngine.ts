@@ -8,6 +8,11 @@ import {
   upstreamReasonShort,
 } from './providerErrors.ts';
 import {
+  isModelNotFoundError,
+  isTransientGeminiError,
+  withGeminiRetry,
+} from './geminiResilience.ts';
+import {
   BUILTIN_VOICES,
   getCustomVoiceDecryptedAudio,
   getToneDirective,
@@ -56,6 +61,24 @@ export function resetGeminiClients(): void {
   ai = createGeminiClient();
   ttsAi = createTtsClient();
 }
+
+/**
+ * Text-generation model fallback chain (v1.1.6).
+ *
+ * The primary model is the codebase's configured constant. When it
+ * stays overloaded (persistent 503 UNAVAILABLE — retries alone do not
+ * help, the owner's key check via the models list still passes) or
+ * does not exist (404), generation moves on quickly to the next REAL
+ * Gemini API model: the current Flash class first, then the stable
+ * high-availability Flash models. The story is still generated ONLY
+ * by Gemini — this is a MODEL fallback, never a content fallback.
+ */
+const GEMINI_TEXT_MODEL_CHAIN = [
+  'gemini-4-hydrogen',
+  'gemini-3-flash-preview',
+  'gemini-2.5-flash',
+  'gemini-2.0-flash',
+] as const;
 
 export interface FaceLockProfile {
   identityHash: string;
@@ -514,9 +537,7 @@ export async function generateFullLengthScenes(params: {
     Math.floor(targetSceneCount * 0.6),
   );
 
-  let parsed: unknown;
-  try {
-    const prompt = `أنت مخرج وسيناريست محترف بتكتب قصص كاملة باللهجة المصرية الشعبية الأصيلة فقط (عامية مصرية قاهرية 100% — ممنوع تماماً الفصحى وممنوع أي حروف أو كلمات إنجليزية في نص الكلام).
+  const prompt = `أنت مخرج وسيناريست محترف بتكتب قصص كاملة باللهجة المصرية الشعبية الأصيلة فقط (عامية مصرية قاهرية 100% — ممنوع تماماً الفصحى وممنوع أي حروف أو كلمات إنجليزية في نص الكلام).
 
 فكرة القصة من المستخدم:
 """
@@ -539,36 +560,88 @@ ${params.storyText}
 - visualPrompt: وصف تفصيلي فريد للمشهد البصري بالعربية لو كان broll (أو تعبير وجه الراوي لو كان narrator)
 - durationSec: رقم من 7 إلى 10.`;
 
-    const resp = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: prompt,
-      config: {
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.ARRAY,
-          items: {
-            type: Type.OBJECT,
-            properties: {
-              type: { type: Type.STRING },
-              text: { type: Type.STRING },
-              tone: { type: Type.STRING },
-              visualPrompt: { type: Type.STRING },
-              durationSec: { type: Type.NUMBER },
-            },
-          },
-        },
-      },
-    });
+  // v1.1.6: retry + model fallback chain. A single model can stay
+  // overloaded (persistent 503) while the key itself is fine, so each
+  // model gets only a couple of quick transient retries and then the
+  // next model in GEMINI_TEXT_MODEL_CHAIN is tried. Key/permission
+  // failures are identical for every model and fail fast. The final
+  // error keeps the sanitized upstream reason (v1.1.5 rule).
+  const client = ai;
+  let parsed: unknown = undefined;
+  let generated = false;
+  let lastReason = '';
+  let lastWasTransient = false;
 
-    parsed = JSON.parse(resp.text || '[]');
-  } catch (err) {
-    // v1.1.5: never swallow the upstream error again — log the full
-    // Gemini status/message server-side and carry the sanitized reason
-    // into the user-facing error so a bad key is self-diagnosing.
-    const info = logProviderError('gemini scene-generation (gemini-4-hydrogen)', err);
+  for (const model of GEMINI_TEXT_MODEL_CHAIN) {
+    try {
+      const resp = await withGeminiRetry(
+        `gemini scene-generation (${model})`,
+        () =>
+          client.models.generateContent({
+            model,
+            contents: prompt,
+            config: {
+              // thinkingLevel exists on the primary + Gemini 3 models;
+              // the stable 2.5/2.0 fallbacks reject it, so it is only
+              // sent where supported.
+              ...(model === 'gemini-4-hydrogen' || model.startsWith('gemini-3-')
+                ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+                : {}),
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    type: { type: Type.STRING },
+                    text: { type: Type.STRING },
+                    tone: { type: Type.STRING },
+                    visualPrompt: { type: Type.STRING },
+                    durationSec: { type: Type.NUMBER },
+                  },
+                },
+              },
+            },
+          }),
+        { maxAttempts: 2 },
+      );
+      parsed = JSON.parse(resp.text || '[]');
+      console.log(
+        `[gemini] scene-generation succeeded with model ${model}`,
+      );
+      generated = true;
+      break;
+    } catch (err) {
+      const info = logProviderError(`gemini scene-generation (${model})`, err);
+      if (
+        info.code === 'API_KEY_INVALID' ||
+        info.code === 'PERMISSION_DENIED' ||
+        info.status === 401
+      ) {
+        throw new Error(
+          `تعذّر توليد سيناريو القصة بمحرك Gemini (السبب من جوجل: ${upstreamReasonShort(info)}) — تحقق من مفتاح Gemini في لوحة المالك (الأدمن) ومن اتصال الإنترنت، ثم حاول مرة أخرى.`,
+        );
+      }
+      // 404 (model does not exist) or an overload that outlived its
+      // retries: remember the reason and move to the next model.
+      if (isModelNotFoundError(err)) {
+        console.log(
+          `[gemini] scene-generation model ${model} not found — moving to the next model in the chain`,
+        );
+      }
+      lastReason = upstreamReasonShort(info);
+      lastWasTransient = isTransientGeminiError(err);
+    }
+  }
+
+  if (!generated) {
+    if (lastWasTransient) {
+      throw new Error(
+        `تعذّر توليد سيناريو القصة بمحرك Gemini — جوجل مضغوطة دلوقتي (السبب من جوجل: ${lastReason}) — جرّبنا تلقائياً مرات وبأكتر من نموذج، حاول بعد دقيقة.`,
+      );
+    }
     throw new Error(
-      `تعذّر توليد سيناريو القصة بمحرك Gemini (السبب من جوجل: ${upstreamReasonShort(info)}) — تحقق من مفتاح Gemini في لوحة المالك (الأدمن) ومن اتصال الإنترنت، ثم حاول مرة أخرى.`,
+      `تعذّر توليد سيناريو القصة بمحرك Gemini (السبب من جوجل: ${lastReason}) — تحقق من مفتاح Gemini في لوحة المالك (الأدمن) ومن اتصال الإنترنت، ثم حاول مرة أخرى.`,
     );
   }
 
@@ -591,10 +664,11 @@ ${params.storyText}
 
 /**
  * Generates Egyptian Arabic speech WAV with automatic Free-Tier Fallback Chain:
- * 1) Gemini 3.8 Flash TTS (Voice Design + emotional bursts)
- * 2) Gemini 3.8 Flash Lite TTS
- * 3) Optional ElevenLabs Free Tier (if ELEVENLABS_API_KEY is configured)
- * 4) Expressive local WAV formant synthesizer fallback (never fails)
+ * 1) Gemini TTS models (3.8 Flash TTS, 3.8 Flash Lite TTS, then the real
+ *    Gemini 2.5 Flash/Pro Preview TTS) — each with quick transient
+ *    retries, skipping missing/overloaded models fast (v1.1.6)
+ * 2) Optional ElevenLabs Free Tier (if ELEVENLABS_API_KEY is configured)
+ * 3) Expressive local WAV formant synthesizer fallback (never fails)
  */
 export async function synthesizeEgyptianSpeechWav(params: {
   text: string;
@@ -655,9 +729,19 @@ export async function synthesizeEgyptianSpeechWav(params: {
   // by the caller when every real TTS provider failed (v1.1.5).
   let lastErrorReason: string | undefined;
 
-  // Attempt 1 & 2: Gemini 3.8 TTS Free Tier models
+  // Attempts 1-4: Gemini TTS models with quick transient retries and
+  // model fallback (v1.1.6). The two codename models come first, then
+  // the real Gemini 2.5 TTS models — so a model that is missing (404)
+  // or persistently overloaded (503) is skipped fast instead of
+  // killing the scene's narration.
   if (ttsAi) {
-    const models = ['gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts'] as const;
+    const ttsClient = ttsAi;
+    const models = [
+      'gemini-3.8-flash-tts',
+      'gemini-3.8-flash-lite-tts',
+      'gemini-2.5-flash-preview-tts',
+      'gemini-2.5-pro-preview-tts',
+    ] as const;
     for (const modelName of models) {
       try {
         const spokenText =
@@ -665,47 +749,62 @@ export async function synthesizeEgyptianSpeechWav(params: {
             ? `${toneDir.tagPrefix}${params.text}`
             : params.text;
 
-        const resp = await ttsAi.models.generateContent({
-          model: modelName,
-          contents: [
-            {
-              role: 'user',
-              parts: [
+        const base64Audio = await withGeminiRetry(
+          `gemini tts (${modelName})`,
+          async () => {
+            const resp = await ttsClient.models.generateContent({
+              model: modelName,
+              contents: [
                 {
-                  text: spokenText,
-                  speechMetadata: {
-                    style: `${baseStyle} Tone: ${toneDir.style}. Speak strictly in Egyptian Arabic dialect.`,
-                  },
+                  role: 'user',
+                  parts: [
+                    {
+                      text: spokenText,
+                      speechMetadata: {
+                        style: `${baseStyle} Tone: ${toneDir.style}. Speak strictly in Egyptian Arabic dialect.`,
+                      },
+                    },
+                  ],
                 },
               ],
-            },
-          ],
-          config: {
-            responseModalities: ['AUDIO'],
-            speechConfig: {
-              voiceConfig: {
-                prebuiltVoiceConfig: { voiceName: prebuiltVoice },
+              config: {
+                responseModalities: ['AUDIO'],
+                speechConfig: {
+                  voiceConfig: {
+                    prebuiltVoiceConfig: { voiceName: prebuiltVoice },
+                  },
+                },
               },
-            },
-          },
-        });
+            });
 
-        const base64Audio =
-          resp.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-        if (base64Audio) {
-          fs.writeFileSync(rawTempWav, Buffer.from(base64Audio, 'base64'));
-          await applyPitchAndNormalize(rawTempWav);
-          const dur = await probeMediaDurationSec(params.outputWavPath);
-          return { durationSec: dur, provider: modelName };
-        }
-        lastErrorReason = 'Gemini TTS رد من غير صوت';
-        console.error(
-          `[provider-error] gemini tts (${modelName}): response contained no audio data`,
+            const audio =
+              resp.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+            if (!audio) {
+              throw new Error('Gemini TTS response contained no audio data');
+            }
+            return audio;
+          },
+          { maxAttempts: 2 },
         );
+
+        fs.writeFileSync(rawTempWav, Buffer.from(base64Audio, 'base64'));
+        await applyPitchAndNormalize(rawTempWav);
+        const dur = await probeMediaDurationSec(params.outputWavPath);
+        return { durationSec: dur, provider: modelName };
       } catch (err) {
         // Auto-fallback to next TTS model/provider — but log the reason.
-        const info = logProviderError(`gemini tts (${modelName})`, err);
-        lastErrorReason = `Gemini: ${upstreamReasonShort(info)}`;
+        if (
+          err instanceof Error &&
+          err.message.includes('no audio data')
+        ) {
+          lastErrorReason = 'Gemini TTS رد من غير صوت';
+          console.error(
+            `[provider-error] gemini tts (${modelName}): response contained no audio data`,
+          );
+        } else {
+          const info = logProviderError(`gemini tts (${modelName})`, err);
+          lastErrorReason = `Gemini: ${upstreamReasonShort(info)}`;
+        }
       }
     }
   }
