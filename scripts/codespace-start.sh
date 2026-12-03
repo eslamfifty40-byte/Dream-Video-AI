@@ -22,6 +22,7 @@ set -a
 . "$SECRETS_FILE"
 set +a
 
+git pull --ff-only origin main || true
 bun install --silent
 bun run build
 
