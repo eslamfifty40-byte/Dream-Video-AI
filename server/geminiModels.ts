@@ -68,6 +68,43 @@ const GEMINI_TTS_MODEL_PREFERENCE: readonly string[] = [
   'gemini-3.8-flash-lite-tts',
 ];
 
+/**
+ * Retired models (v1.2.3 cleanup). ListModels still LISTS these for a
+ * newly issued key, but generateContent answers 404 "no longer
+ * available to new users" for every one of them (seen live 2026-12-03,
+ * including in the aux chains — e.g. B-Roll prompt translation walking
+ * into gemini-2.5-flash-lite / gemini-2.5-flash and burning attempts).
+ * They are filtered out of every discovered chain so chains are built
+ * from discovered models plus only the known-good successors
+ * (gemini-3.8-flash, gemini-3.5-flash-lite, gemini-4-hydrogen and the
+ * 3.8 TTS class). The static fallbacks above never contained them.
+ */
+export const GEMINI_RETIRED_MODELS: ReadonlySet<string> = new Set([
+  'gemini-2.5-flash',
+  'gemini-2.5-flash-lite',
+  'gemini-2.0-flash',
+  'gemini-3-flash-preview',
+  'gemini-2.5-flash-preview-tts',
+  'gemini-2.5-pro-preview-tts',
+]);
+
+/** True when Google has retired this model for new users (404 at call time). */
+export function isRetiredGeminiModel(name: string): boolean {
+  return GEMINI_RETIRED_MODELS.has(name.toLowerCase());
+}
+
+/** Drop retired models from a discovered name list, logging what was cut. */
+function dropRetiredModels(names: string[], kind: 'text' | 'tts'): string[] {
+  const kept = names.filter((n) => !isRetiredGeminiModel(n));
+  const dropped = names.filter((n) => isRetiredGeminiModel(n));
+  if (dropped.length > 0) {
+    console.log(
+      `[gemini] retired-model cleanup (${kind}): excluding ${dropped.join(', ')}`,
+    );
+  }
+  return kept;
+}
+
 interface DiscoveredModel {
   /** Bare model id, e.g. "gemini-3.8-flash" (the "models/" prefix stripped). */
   name: string;
@@ -288,9 +325,10 @@ export async function getTextModelChain(): Promise<string[]> {
     return applyChainHygiene([...GEMINI_TEXT_MODEL_STATIC_FALLBACK], 'text');
   }
 
-  const available = models
-    .filter(supportsGenerateContent)
-    .map((m) => m.name);
+  const available = dropRetiredModels(
+    models.filter(supportsGenerateContent).map((m) => m.name),
+    'text',
+  );
   const chain: string[] = [];
   for (const pref of GEMINI_TEXT_MODEL_PREFERENCE) {
     if (available.includes(pref) && !chain.includes(pref)) chain.push(pref);
@@ -327,10 +365,13 @@ export async function getTtsModelChain(): Promise<string[]> {
     return applyChainHygiene([...GEMINI_TTS_MODEL_STATIC_FALLBACK], 'tts');
   }
 
-  const available = models
-    .filter(supportsGenerateContent)
-    .map((m) => m.name)
-    .filter((n) => n.toLowerCase().includes('tts'));
+  const available = dropRetiredModels(
+    models
+      .filter(supportsGenerateContent)
+      .map((m) => m.name)
+      .filter((n) => n.toLowerCase().includes('tts')),
+    'tts',
+  );
   const chain: string[] = [];
   for (const pref of GEMINI_TTS_MODEL_PREFERENCE) {
     if (available.includes(pref) && !chain.includes(pref)) chain.push(pref);

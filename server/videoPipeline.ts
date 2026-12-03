@@ -479,8 +479,16 @@ async function generateMoodBackgroundMusic(
 /**
  * FREE talking-head animation through public Hugging Face Spaces.
  *
- * Two live, free Gradio Spaces are tried in order (both verified against
- * their published /config and API info on 2026-12-03):
+ * Three free Gradio Spaces are tried in order:
+ *  0) akin23/SadTalker-API — purpose-built SadTalker API Space, Gradio
+ *     5.25.2, verified live against the HF API and its own
+ *     /gradio_api/info on 2026-12-03 (runtime RUNNING). Named endpoint
+ *     /predict takes exactly [source_image, driven_audio] and returns
+ *     one VideoData object {video, subtitles}. Standard Gradio 5 queue
+ *     protocol: /gradio_api/upload -> /gradio_api/queue/predict ->
+ *     /gradio_api/queue/data (SSE). This is the PRIMARY animator since
+ *     v1.2.3 — the two older Spaces below now fail server-side.
+ *     https://huggingface.co/spaces/akin23/SadTalker-API
  *  1) kevinwang676/SadTalker — classic SadTalker (head, eyes and lips move
  *     together), Gradio 3.37. The queue API (/queue/join) is gone on
  *     current HF hosting (404 on both prefixes, probed 2026-12-03), so
@@ -628,6 +636,138 @@ async function hfReadQueueStream(
     }
   }
   return null;
+}
+
+/**
+ * PRIMARY free animator (v1.2.3): akin23/SadTalker-API — a maintained,
+ * purpose-built SadTalker API Space on Gradio 5.25.2. Its named
+ * endpoint /predict takes exactly two FileData params in order
+ * (source_image, driven_audio) and returns one VideoData object
+ * {video: FileData, subtitles: FileData|null}. Protocol: multipart
+ * upload to /gradio_api/upload, join via POST /gradio_api/queue/predict,
+ * stream the result from /gradio_api/queue/data?event_id=… (SSE,
+ * read by the shared hfReadQueueStream), then download the result
+ * video from .video.url or /gradio_api/file/<.video.path>.
+ */
+async function hfSadTalkerApiAnimate(params: {
+  token: string;
+  imageBuffer: Buffer;
+  audioBuffer: Buffer;
+  deadline: number;
+}): Promise<Buffer | null> {
+  const base = 'https://akin23-sadtalker-api.hf.space';
+  const remain = () => Math.max(1000, params.deadline - Date.now());
+  const startedAt = Date.now();
+
+  const imgPath = await hfUploadFile(
+    base,
+    '/gradio_api',
+    params.token,
+    params.imageBuffer,
+    'narrator.png',
+    'image/png',
+    Math.min(20000, remain()),
+  );
+  if (!imgPath) return null;
+  const audioPath = await hfUploadFile(
+    base,
+    '/gradio_api',
+    params.token,
+    params.audioBuffer,
+    'speech.wav',
+    'audio/wav',
+    Math.min(20000, remain()),
+  );
+  if (!audioPath) return null;
+
+  const fileData = (p: string, orig: string, mime: string) => ({
+    path: p,
+    orig_name: orig,
+    mime_type: mime,
+    meta: { _type: 'gradio.FileData' },
+  });
+  const joinRes = await fetch(`${base}/gradio_api/queue/predict`, {
+    method: 'POST',
+    headers: {
+      ...hfAuthHeaders(params.token),
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      data: [
+        fileData(imgPath, 'narrator.png', 'image/png'),
+        fileData(audioPath, 'speech.wav', 'audio/wav'),
+      ],
+    }),
+    signal: AbortSignal.timeout(Math.min(20000, remain())),
+  });
+  if (!joinRes.ok) {
+    const errBody = await joinRes.text().catch(() => '');
+    logProviderError(
+      'hf sadtalker-api queue/predict',
+      new Error(`HTTP ${joinRes.status} body: ${errBody.slice(0, 300)}`),
+    );
+    return null;
+  }
+  const joinJson = (await joinRes.json()) as { event_id?: string };
+  if (!joinJson.event_id) {
+    logProviderError(
+      'hf sadtalker-api queue/predict',
+      new Error('join response carried no event_id'),
+    );
+    return null;
+  }
+  console.log('[animator] sadtalker-api join via /gradio_api/queue/predict');
+
+  const streamRes = await fetch(
+    `${base}/gradio_api/queue/data?event_id=${encodeURIComponent(joinJson.event_id)}`,
+    {
+      headers: hfAuthHeaders(params.token),
+      signal: AbortSignal.timeout(remain()),
+    },
+  );
+  if (!streamRes.ok) {
+    const errBody = await streamRes.text().catch(() => '');
+    logProviderError(
+      'hf sadtalker-api queue/data',
+      new Error(`HTTP ${streamRes.status} body: ${errBody.slice(0, 300)}`),
+    );
+    return null;
+  }
+  const data = await hfReadQueueStream(
+    streamRes,
+    params.deadline,
+    'sadtalker-api',
+  );
+  // /predict returns one VideoData object: {video, subtitles}.
+  const out = data?.[0] as
+    | { video?: { path?: string; url?: string } }
+    | undefined;
+  const videoRef = out?.video;
+  if (!videoRef) return null;
+  const outUrl =
+    videoRef.url ||
+    (videoRef.path
+      ? `${base}/gradio_api/file/${videoRef.path.replace(/^\//, '')}`
+      : null);
+  if (!outUrl) return null;
+  const videoRes = await fetch(outUrl, {
+    headers: hfAuthHeaders(params.token),
+    signal: AbortSignal.timeout(Math.min(30000, remain())),
+  });
+  if (!videoRes.ok) {
+    const errBody = await videoRes.text().catch(() => '');
+    logProviderError(
+      'hf sadtalker-api result download',
+      new Error(`HTTP ${videoRes.status} body: ${errBody.slice(0, 300)}`),
+    );
+    return null;
+  }
+  const buf = Buffer.from(await videoRes.arrayBuffer());
+  if (buf.length <= 10000) return null;
+  console.log(
+    `[animator] sadtalker-api ok in ${Math.round((Date.now() - startedAt) / 1000)}s`,
+  );
+  return buf;
 }
 
 async function hfSadTalkerAnimate(params: {
@@ -882,6 +1022,18 @@ export async function animateNarratorWithFreeHfSpaces(params: {
 }): Promise<{ videoBuffer: Buffer; tag: string } | null> {
   const perSpaceMs = hfAnimatorTimeoutMs();
   try {
+    const api = await hfSadTalkerApiAnimate({
+      token: params.token,
+      imageBuffer: params.imageBuffer,
+      audioBuffer: params.audioBuffer,
+      deadline: Date.now() + perSpaceMs,
+    });
+    if (api) return { videoBuffer: api, tag: 'hf-sadtalker-api-free' };
+  } catch (err) {
+    // Try the next free Space — failure logged for diagnosis.
+    logProviderError('hf sadtalker-api space', err);
+  }
+  try {
     const sad = await hfSadTalkerAnimate({
       token: params.token,
       imageBuffer: params.imageBuffer,
@@ -974,8 +1126,8 @@ export async function renderSingleSceneClip(params: {
     // carried into the loud failure below so it is self-diagnosing.
     let lastAnimatorReason: string | undefined;
 
-    // Free-First Narrator Animator: public Hugging Face Spaces (SadTalker,
-    // then EchoMimic) using HF_TOKEN — real head/eye/lip motion at no cost,
+    // Free-First Narrator Animator: public Hugging Face Spaces (SadTalker-API,
+    // then SadTalker, then EchoMimic) using HF_TOKEN — real head/eye/lip motion at no cost,
     // with strict Face ID Lock verification before the result is accepted.
     const hfToken = process.env.HF_TOKEN?.trim();
     if (hfToken && params.narratorBuffer) {
