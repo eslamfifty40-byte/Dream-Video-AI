@@ -251,10 +251,14 @@ export async function verifyFaceIdentityConsistency(
       reason: parsed.reason || 'تم فحص الهوية البصرية',
     };
   } catch {
+    // FAIL-CLOSED (owner's #1 rule: the face must NEVER change). If the
+    // identity check itself errors, the candidate is REJECTED and the
+    // pipeline falls back to the locked original photo — never accept an
+    // unverified face with an invented score.
     return {
-      matched: true,
-      score: 0.98,
-      reason: 'تم قفل الملامح مباشرة من الصورة المرجعية',
+      matched: false,
+      score: 0,
+      reason: 'تعذر التحقق من الهوية البصرية، تم رفض النتيجة والإبقاء على الصورة الأصلية المقفولة',
     };
   }
 }
@@ -514,7 +518,7 @@ ${params.storyText}
       });
 
       const parsed = JSON.parse(resp.text || '[]');
-      if (Array.isArray(parsed) && parsed.length >= 12) {
+      if (Array.isArray(parsed) && parsed.length >= 6) {
         return normalizeScenes(parsed);
       }
     } catch {

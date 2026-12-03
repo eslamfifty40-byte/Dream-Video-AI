@@ -41,7 +41,26 @@ export function UpdateChecker() {
       if (res.ok) {
         const data = (await res.json()) as RemoteVersion;
         if (data?.version && isNewer(data.version, APP_VERSION)) {
-          setRemote(data);
+          // Loop guard: if we already tried to apply THIS version twice
+          // and are still running the old build (e.g. the deployment lags
+          // behind version.json), stop nagging until a newer one appears —
+          // an update dialog must never lock the app in a reload loop.
+          let attempts = 0;
+          try {
+            const raw = sessionStorage.getItem('dva_update_attempts');
+            if (raw) {
+              const parsed = JSON.parse(raw) as {
+                version: string;
+                count: number;
+              };
+              if (parsed.version === data.version) attempts = parsed.count;
+            }
+          } catch {
+            attempts = 0;
+          }
+          if (attempts < 2) {
+            setRemote(data);
+          }
         }
       }
     } catch {
@@ -60,6 +79,20 @@ export function UpdateChecker() {
   const applyUpdate = async () => {
     setUpdating(true);
     setProgress(0);
+    try {
+      const raw = sessionStorage.getItem('dva_update_attempts');
+      let count = 0;
+      if (raw) {
+        const parsed = JSON.parse(raw) as { version: string; count: number };
+        if (parsed.version === remote?.version) count = parsed.count;
+      }
+      sessionStorage.setItem(
+        'dva_update_attempts',
+        JSON.stringify({ version: remote?.version, count: count + 1 }),
+      );
+    } catch {
+      // sessionStorage unavailable: proceed without the loop guard record.
+    }
     try {
       // REAL download with REAL progress (like the owner's Android apps):
       // fetch the fresh index.html, discover the new build's asset files,
