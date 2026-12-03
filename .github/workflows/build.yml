@@ -5,6 +5,9 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -71,19 +74,29 @@ jobs:
         run: |
           cd android-app
           gradle assembleRelease --no-daemon
-          cp app/build/outputs/apk/release/app-release.apk "$GITHUB_WORKSPACE/DreamVideoAI-v1.1.1.apk"
+          cp app/build/outputs/apk/release/app-release.apk "$GITHUB_WORKSPACE/DreamVideoAI-v$(grep -oP "versionName\s+'\K[^']+" app/build.gradle).apk"
           ls -la "$GITHUB_WORKSPACE/DreamVideoAI-v1.1.1.apk"
 
       - name: Verify APK badging and signature
         run: |
           AAPT=$(ls "$ANDROID_HOME"/build-tools/*/aapt2 | sort -V | tail -1)
-          "$AAPT" dump badging DreamVideoAI-v1.1.1.apk | head -4
+          "$AAPT" dump badging DreamVideoAI-*.apk | head -4
           APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
-          "$APKSIGNER" verify --print-certs DreamVideoAI-v1.1.1.apk | grep -i "SHA-256" | head -1
+          "$APKSIGNER" verify --print-certs DreamVideoAI-*.apk | grep -i "SHA-256" | head -1
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: DreamVideoAI-APK
-          path: DreamVideoAI-v1.1.1.apk
+          path: DreamVideoAI-*.apk
           retention-days: 30
+
+      - name: Publish APK to Releases (direct .apk download, no ZIP)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VER=$(grep -oP "versionName\s+'\K[^']+" android-app/app/build.gradle)
+          TAG="v$VER"
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "Dream Video AI $TAG" --notes "تطبيق Dream Video AI للأندرويد — حمّل ملف الـAPK وثبّته مباشرة."
+          gh release upload "$TAG" "DreamVideoAI-v$VER.apk" --clobber
+          echo "Direct download: https://github.com/${{ github.repository }}/releases/download/$TAG/DreamVideoAI-v1.1.1.apk"
