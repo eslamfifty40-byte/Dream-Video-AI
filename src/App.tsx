@@ -11,6 +11,7 @@ import { FlowStudio } from './components/FlowStudio';
 import { LoginScreen } from './components/LoginScreen';
 import { OfflineBanner, PWAInstallButton } from './components/PWAInstallButton';
 import { PublishingHub } from './components/PublishingHub';
+import { UpdateChecker } from './components/UpdateChecker';
 import { apiFetch, setAccessToken, tryRefreshSession } from './lib/api';
 import type { NotificationItem, ProjectItem, UserProfile } from './types';
 
@@ -105,6 +106,7 @@ export default function App() {
           }}
         />
         <OfflineBanner />
+        <UpdateChecker />
       </>
     );
   }
@@ -114,12 +116,14 @@ export default function App() {
       <>
         <AdminDashboard onLogout={handleLogout} />
         <OfflineBanner />
+        <UpdateChecker />
       </>
     );
   }
 
   return (
     <div className="min-h-screen bg-[#07060B] pb-20 text-[#F5F3FF] md:pb-8">
+      <UpdateChecker />
       {/* Top Bar */}
       <header className="sticky top-0 z-30 border-b border-white/10 bg-[#07060B]/90 backdrop-blur-md">
         <div className="mx-auto flex max-w-7xl items-center justify-between gap-6 px-4 py-3 sm:px-6">
