@@ -1,0 +1,41 @@
+name: Build Dream Video AI
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Build frontend
+        run: npm run build
+
+      - name: Package deployable bundle
+        run: |
+          mkdir -p bundle
+          cp -r dist bundle/dist
+          cp -r server bundle/server
+          cp server.ts package.json .env.example bundle/
+          cp -r public bundle/public 2>/dev/null || true
+          cd bundle && zip -r ../dream-video-ai-build.zip . -x "*/node_modules/*"
+          ls -la ../dream-video-ai-build.zip
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dream-video-ai-build
+          path: dream-video-ai-build.zip
+          retention-days: 30
