@@ -724,10 +724,14 @@ async function hfReadQueueStream(
  *    one file per call, multipart field "files" (shared hfUploadFile
  *    with an empty apiPrefix).
  *  - Join: POST {base}/queue/join {"data":[imgRef, audioRef],
- *    "fn_index":0} -> {event_id}. Endpoint fn_index 0 is named
- *    "run_infrence" and takes exactly [image, audio].
- *  - Stream: GET {base}/queue/data?session_hash=<event_id> (SSE, read
- *    by the shared hfReadQueueStream) until process_completed.
+ *    "fn_index":0, "session_hash":<client-generated>} -> {event_id}.
+ *    Gradio 4.29 REQUIRES the client to send its own session_hash —
+ *    without one the join 400s with "Session hash not found." (proven
+ *    live on v1.2.6). Endpoint fn_index 0 is named "run_infrence" and
+ *    takes exactly [image, audio].
+ *  - Stream: GET {base}/queue/data?session_hash=<the same generated
+ *    hash> (SSE, read by the shared hfReadQueueStream) until
+ *    process_completed.
  *  - Result: data[0] is the video FileData -> download via its .url
  *    first (proven), then {base}/gradio_api/file=<path>, then
  *    {base}/file/<path>.
@@ -769,6 +773,12 @@ async function hfWav2LipAnimate(params: {
     mime_type: mime,
     meta: { _type: 'gradio.FileData' },
   });
+  // Gradio 4.29's /queue/join requires the CLIENT to supply the
+  // session_hash (without it: 400 "Session hash not found."); the same
+  // hash then keys the /queue/data stream. Generate 12 base36 chars.
+  const sessionHash = Array.from({ length: 12 }, () =>
+    Math.floor(Math.random() * 36).toString(36),
+  ).join('');
   const joinRes = await fetch(`${base}/queue/join`, {
     method: 'POST',
     headers: {
@@ -781,6 +791,7 @@ async function hfWav2LipAnimate(params: {
         fileData(audioPath, 'speech.wav', 'audio/wav'),
       ],
       fn_index: 0,
+      session_hash: sessionHash,
     }),
     signal: AbortSignal.timeout(Math.min(20000, remain())),
   });
@@ -793,17 +804,14 @@ async function hfWav2LipAnimate(params: {
     return null;
   }
   const joinJson = (await joinRes.json()) as { event_id?: string };
-  if (!joinJson.event_id) {
-    logProviderError(
-      'hf wav2lip queue/join',
-      new Error('join response carried no event_id'),
-    );
-    return null;
-  }
-  console.log('[animator] wav2lip join via /queue/join');
+  console.log(
+    `[animator] wav2lip join via /queue/join${
+      joinJson.event_id ? ` event_id=${joinJson.event_id}` : ''
+    }`,
+  );
 
   const streamRes = await fetch(
-    `${base}/queue/data?session_hash=${encodeURIComponent(joinJson.event_id)}`,
+    `${base}/queue/data?session_hash=${encodeURIComponent(sessionHash)}`,
     {
       headers: hfAuthHeaders(params.token),
       signal: AbortSignal.timeout(remain()),
