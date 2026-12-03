@@ -35,7 +35,7 @@ public class MainActivity extends Activity {
     // The live deployment of Dream Video AI. Change this one line when the
     // app gets a new deployment address.
     static final String APP_URL =
-        "https://ais-pre-5k3q57c26oesymgyw7tck-470110685807.europe-west2.run.app";
+        "https://dream-video-ai-gx6r5959r5qpfwww9-7860.app.github.dev";
 
     private static final int FILE_CHOOSER_REQUEST = 1001;
     private static final int PERMISSION_REQUEST = 1002;
@@ -70,7 +70,7 @@ public class MainActivity extends Activity {
             public boolean shouldOverrideUrlLoading(WebView view, String url) {
                 Uri uri = Uri.parse(url);
                 String host = uri.getHost() == null ? "" : uri.getHost();
-                if (host.endsWith("run.app") || host.endsWith("google.com")
+                if (host.endsWith("run.app") || host.endsWith("github.dev") || host.endsWith("google.com")
                         || "http".equals(uri.getScheme()) && host.isEmpty()) {
                     return false; // stay inside the app
                 }
