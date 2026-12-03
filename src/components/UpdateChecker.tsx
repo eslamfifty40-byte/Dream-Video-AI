@@ -59,21 +59,80 @@ export function UpdateChecker() {
 
   const applyUpdate = async () => {
     setUpdating(true);
-    setProgress(5);
+    setProgress(0);
     try {
-      // Step 1: ask the service worker to fetch the newest build.
-      if ('serviceWorker' in navigator) {
-        const regs = await navigator.serviceWorker.getRegistrations();
-        await Promise.all(regs.map((r) => r.update().catch(() => undefined)));
+      // REAL download with REAL progress (like the owner's Android apps):
+      // fetch the fresh index.html, discover the new build's asset files,
+      // then stream-download every one of them while counting bytes, so
+      // the bar only reaches 100% when the new version is fully in.
+      const bust = `__update=${Date.now()}`;
+      const indexRes = await fetch(`/?${bust}`, { cache: 'no-store' });
+      const html = await indexRes.text();
+      const assetUrls = new Set<string>();
+      for (const m of html.matchAll(/(?:src|href)="([^"]+)"/g)) {
+        const u = m[1];
+        if (u && !u.startsWith('data:') && !u.startsWith('http')) {
+          assetUrls.add(u);
+        }
       }
-      setProgress(45);
-      // Step 2: drop every cached copy of the old build.
+      const files = [...assetUrls];
+      let totalBytes = 0;
+      let doneBytes = 0;
+      let doneFiles = 0;
+
+      const download = async (url: string) => {
+        const res = await fetch(
+          `${url}${url.includes('?') ? '&' : '?'}${bust}`,
+          { cache: 'no-store' },
+        );
+        const len = Number(res.headers.get('content-length') || 0);
+        if (!res.body) {
+          await res.arrayBuffer();
+          doneFiles += 1;
+          return;
+        }
+        const reader = res.body.getReader();
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          doneBytes += value?.length || 0;
+          if (totalBytes > 0) {
+            setProgress(
+              Math.min(97, Math.round((doneBytes / totalBytes) * 100)),
+            );
+          } else {
+            setProgress(
+              Math.min(97, Math.round((doneFiles / files.length) * 100)),
+            );
+          }
+        }
+        doneFiles += 1;
+      };
+
+      // First pass learns sizes when the server provides them.
+      await Promise.all(
+        files.map(async (url) => {
+          try {
+            const head = await fetch(url, {
+              method: 'HEAD',
+              cache: 'no-store',
+            });
+            totalBytes += Number(head.headers.get('content-length') || 0);
+          } catch {
+            // size unknown for this file; progress falls back to file count
+          }
+        }),
+      );
+      for (const url of files) {
+        await download(url);
+      }
+
+      // Download complete: drop the old build's caches and workers, then
+      // reload straight into the new version.
       if ('caches' in window) {
         const keys = await caches.keys();
         await Promise.all(keys.map((k) => caches.delete(k)));
       }
-      setProgress(80);
-      // Step 3: unregister workers so the reload pulls the fresh build.
       if ('serviceWorker' in navigator) {
         const regs = await navigator.serviceWorker.getRegistrations();
         await Promise.all(regs.map((r) => r.unregister().catch(() => undefined)));
