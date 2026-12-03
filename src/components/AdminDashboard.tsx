@@ -48,6 +48,14 @@ interface AdminDashboardProps {
   onLogout: () => void;
 }
 
+interface KeyCheck {
+  ok: boolean;
+  status: number | null;
+  reason: string;
+  code: string;
+  checkedAt: string;
+}
+
 // The credits field must show Western digits (0-9) only: some phones render
 // or type Arabic-Indic digits, so normalize them to Latin digits on every
 // change and drop any non-digit characters.
@@ -72,6 +80,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onLogout }) => {
   const [keyInputs, setKeyInputs] = useState<Record<string, string>>({});
   const [savingKey, setSavingKey] = useState<string | null>(null);
   const [savedKey, setSavedKey] = useState<string | null>(null);
+  // v1.1.5: live-test verdict per key — from the save response (immediate)
+  // and from the server's remembered «آخر فحص» per key.
+  const [keyChecks, setKeyChecks] = useState<Record<string, KeyCheck>>({});
+  const [keyTestMsg, setKeyTestMsg] = useState<
+    Record<string, { ok: boolean; text: string }>
+  >({});
 
   const loadData = useCallback(async () => {
     try {
@@ -85,10 +99,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onLogout }) => {
       setError(err instanceof Error ? err.message : 'تعذر تحميل بيانات الإدارة.');
     }
     try {
-      const kRes = await apiFetch<{ keys: Record<string, boolean> }>(
-        '/api/admin/service-keys',
-      );
+      const kRes = await apiFetch<{
+        keys: Record<string, boolean>;
+        checks?: Record<string, KeyCheck>;
+      }>('/api/admin/service-keys');
       setKeyStatus(kRes.keys);
+      if (kRes.checks) setKeyChecks(kRes.checks);
     } catch {
       // Keys section stays empty if the endpoint is unavailable.
     }
@@ -170,19 +186,43 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onLogout }) => {
     if (!value) return;
     setError(null);
     setSavingKey(name);
+    setKeyTestMsg((prev) => {
+      const next = { ...prev };
+      delete next[name];
+      return next;
+    });
     try {
-      const res = await apiFetch<{ keys: Record<string, boolean> }>(
-        '/api/admin/service-keys',
-        {
-          method: 'POST',
-          body: JSON.stringify({ name, value }),
-        },
-      );
+      const res = await apiFetch<{
+        keys: Record<string, boolean>;
+        checks?: Record<string, KeyCheck>;
+        test?: (KeyCheck & { name: string }) | null;
+      }>('/api/admin/service-keys', {
+        method: 'POST',
+        body: JSON.stringify({ name, value }),
+      });
       setKeyStatus(res.keys);
+      if (res.checks) setKeyChecks(res.checks);
       // The value is write-only: clear the field immediately after saving.
       setKeyInputs((prev) => ({ ...prev, [name]: '' }));
       setSavedKey(name);
       setTimeout(() => setSavedKey(null), 2500);
+      // v1.1.5: show the LIVE test verdict right under the field.
+      if (res.test) {
+        setKeyTestMsg((prev) => ({
+          ...prev,
+          [name]: res.test!.ok
+            ? { ok: true, text: 'تم الحفظ ✓ والمفتاح شغال' }
+            : {
+                ok: false,
+                text: `تم الحفظ لكن المفتاح لا يعمل: ${res.test!.reason}`,
+              },
+        }));
+      } else {
+        setKeyTestMsg((prev) => ({
+          ...prev,
+          [name]: { ok: true, text: 'تم الحفظ ✓' },
+        }));
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'تعذر حفظ المفتاح.');
     } finally {
@@ -343,17 +383,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onLogout }) => {
           </h2>
           <p className="mt-1.5 text-xs leading-relaxed text-zinc-400">
             المفاتيح تُحفظ مشفّرة على الخادم ولا تظهر مرة أخرى — تُدخل هنا مرة
-            واحدة فقط، وتعمل فوراً من غير إعادة تشغيل.
+            واحدة فقط، وتعمل فوراً من غير إعادة تشغيل. عند الحفظ يتم فحص
+            المفتاح فوراً عند الخدمة نفسها، وتظهر لك النتيجة: شغال أو سبب
+            الرفض بالحرف.
           </p>
           <div className="mt-5 space-y-4">
             {SERVICE_KEY_FIELDS.map((field) => {
               const isSet = Boolean(keyStatus[field.name]);
               const value = keyInputs[field.name] || '';
+              const testMsg = keyTestMsg[field.name];
+              const lastCheck = keyChecks[field.name];
               return (
-                <div
-                  key={field.name}
-                  className="grid min-w-0 gap-3 md:grid-cols-[1fr_auto] md:items-end"
-                >
+                <div key={field.name} className="min-w-0">
+                <div className="grid min-w-0 gap-3 md:grid-cols-[1fr_auto] md:items-end">
                   <div className="min-w-0">
                     <label className="flex min-w-0 flex-wrap items-center gap-2 text-xs font-medium text-zinc-300">
                       {field.label}
@@ -402,11 +444,38 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onLogout }) => {
                       <Save className="h-4 w-4" />
                     )}
                     {savingKey === field.name
-                      ? 'جاري الحفظ...'
+                      ? 'جاري الحفظ والفحص...'
                       : savedKey === field.name
                         ? 'تم الحفظ'
                         : 'حفظ'}
                   </button>
+                </div>
+                {testMsg && (
+                  <p
+                    className={`mt-2 rounded-lg border px-3 py-2 text-xs font-semibold leading-relaxed ${
+                      testMsg.ok
+                        ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+                        : 'border-red-500/30 bg-red-500/10 text-red-300'
+                    }`}
+                  >
+                    {testMsg.text}
+                  </p>
+                )}
+                {!testMsg && lastCheck && (
+                  <p className="mt-2 text-[11px] leading-relaxed text-zinc-500">
+                    آخر فحص:{' '}
+                    {lastCheck.ok ? (
+                      <span className="font-semibold text-emerald-400">
+                        المفتاح شغال ✓
+                      </span>
+                    ) : (
+                      <span className="font-semibold text-red-400">
+                        المفتاح لا يعمل — {lastCheck.reason}
+                      </span>
+                    )}{' '}
+                    • {fmtDateTime(lastCheck.checkedAt)}
+                  </p>
+                )}
                 </div>
               );
             })}

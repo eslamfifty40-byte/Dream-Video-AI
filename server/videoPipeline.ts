@@ -13,6 +13,10 @@ import {
 } from './aiEngine.ts';
 import { decryptBuffer, encryptBuffer } from './crypto.ts';
 import {
+  logProviderError,
+  upstreamReasonShort,
+} from './providerErrors.ts';
+import {
   assertPathInside,
   createNotification,
   db,
@@ -522,7 +526,13 @@ async function hfUploadFile(
     body: form,
     signal: AbortSignal.timeout(timeoutMs),
   });
-  if (!res.ok) return null;
+  if (!res.ok) {
+    logProviderError(
+      `hf space upload (${base})`,
+      new Error(`HTTP ${res.status}`),
+    );
+    return null;
+  }
   const paths = (await res.json()) as string[];
   return Array.isArray(paths) && typeof paths[0] === 'string' ? paths[0] : null;
 }
@@ -562,6 +572,9 @@ async function hfReadQueueStream(
           continue;
         }
         if (payload.msg === 'process_failed' || lastEvent === 'error') {
+          console.error(
+            `[provider-error] hf space queue: process failed (${payload.msg || lastEvent})`,
+          );
           return null;
         }
         // Legacy Gradio 3: { msg: 'process_completed', output: { data } }
@@ -574,7 +587,8 @@ async function hfReadQueueStream(
         }
       }
     }
-  } catch {
+  } catch (err) {
+    logProviderError('hf space queue stream', err);
     return null;
   } finally {
     try {
@@ -645,7 +659,10 @@ async function hfSadTalkerAnimate(params: {
     }),
     signal: AbortSignal.timeout(Math.min(15000, remain())),
   });
-  if (!joinRes.ok) return null;
+  if (!joinRes.ok) {
+    logProviderError('hf sadtalker queue/join', new Error(`HTTP ${joinRes.status}`));
+    return null;
+  }
 
   const streamRes = await fetch(`${base}/queue/data?session_hash=${sessionHash}`, {
     headers: hfAuthHeaders(params.token),
@@ -669,7 +686,10 @@ async function hfSadTalkerAnimate(params: {
     headers: hfAuthHeaders(params.token),
     signal: AbortSignal.timeout(Math.min(30000, remain())),
   });
-  if (!videoRes.ok) return null;
+  if (!videoRes.ok) {
+    logProviderError('hf sadtalker result download', new Error(`HTTP ${videoRes.status}`));
+    return null;
+  }
   const buf = Buffer.from(await videoRes.arrayBuffer());
   return buf.length > 10000 ? buf : null;
 }
@@ -743,7 +763,10 @@ async function hfEchoMimicAnimate(params: {
     }),
     signal: AbortSignal.timeout(Math.min(15000, remain())),
   });
-  if (!joinRes.ok) return null;
+  if (!joinRes.ok) {
+    logProviderError('hf echomimic queue/generate_video', new Error(`HTTP ${joinRes.status}`));
+    return null;
+  }
   const joinJson = (await joinRes.json()) as { event_id?: string };
   if (!joinJson.event_id) return null;
 
@@ -764,7 +787,10 @@ async function hfEchoMimicAnimate(params: {
     headers: hfAuthHeaders(params.token),
     signal: AbortSignal.timeout(Math.min(30000, remain())),
   });
-  if (!videoRes.ok) return null;
+  if (!videoRes.ok) {
+    logProviderError('hf echomimic result download', new Error(`HTTP ${videoRes.status}`));
+    return null;
+  }
   const buf = Buffer.from(await videoRes.arrayBuffer());
   return buf.length > 10000 ? buf : null;
 }
@@ -788,8 +814,9 @@ async function animateNarratorWithFreeHfSpaces(params: {
       deadline: Math.min(overallDeadline, Date.now() + 70_000),
     });
     if (sad) return { videoBuffer: sad, tag: 'hf-sadtalker-free' };
-  } catch {
-    // Try the next free Space
+  } catch (err) {
+    // Try the next free Space — failure logged for diagnosis.
+    logProviderError('hf sadtalker space', err);
   }
   if (Date.now() < overallDeadline - 15_000) {
     try {
@@ -801,8 +828,9 @@ async function animateNarratorWithFreeHfSpaces(params: {
         deadline: overallDeadline,
       });
       if (echo) return { videoBuffer: echo, tag: 'hf-echomimic-free' };
-    } catch {
-      // Fall through to the paid/overlay chain
+    } catch (err) {
+      // Fall through to the paid/overlay chain — failure logged.
+      logProviderError('hf echomimic space', err);
     }
   }
   return null;
@@ -840,7 +868,7 @@ async function renderSingleSceneClip(params: {
   // never be delivered as a success.
   if (ttsResult.provider === 'local-cadence-fallback') {
     throw new Error(
-      'تعذر توليد صوت الراوي الحقيقي — لم تستجب أي خدمة صوت حقيقية. تحقق من مفتاح Gemini أو ElevenLabs في لوحة المالك (الأدمن) ثم حاول مرة أخرى.',
+      `تعذر توليد صوت الراوي الحقيقي — لم تستجب أي خدمة صوت حقيقية${ttsResult.lastErrorReason ? ` (آخر سبب: ${ttsResult.lastErrorReason})` : ''}. تحقق من مفتاح Gemini أو ElevenLabs في لوحة المالك (الأدمن) ثم حاول مرة أخرى.`,
     );
   }
 
@@ -869,6 +897,9 @@ async function renderSingleSceneClip(params: {
   // 2) Render video visual segment
   if (params.scene.type === 'narrator' && params.narratorPortraitPath && params.overlays) {
     let narratorAnimated = false;
+    // v1.1.5: sanitized reason of the most recent animator failure,
+    // carried into the loud failure below so it is self-diagnosing.
+    let lastAnimatorReason: string | undefined;
 
     // Free-First Narrator Animator: public Hugging Face Spaces (SadTalker,
     // then EchoMimic) using HF_TOKEN — real head/eye/lip motion at no cost,
@@ -947,8 +978,11 @@ async function renderSingleSceneClip(params: {
             }
           }
         }
-      } catch {
-        // Automatic fallback to Replicate SadTalker / Wav2Lip / overlay engine
+      } catch (err) {
+        // Automatic fallback to Replicate SadTalker / Wav2Lip / overlay
+        // engine — failure logged + reason kept for the loud error.
+        const info = logProviderError('hf free narrator animator', err);
+        lastAnimatorReason = `Hugging Face: ${upstreamReasonShort(info)}`;
       }
     }
 
@@ -975,9 +1009,20 @@ async function renderSingleSceneClip(params: {
                 latestVersionId = modelJson.latest_version.id;
                 break;
               }
+            } else {
+              const info = logProviderError(
+                `replicate model lookup (${modelSlug})`,
+                new Error(`HTTP ${modelRes.status}`),
+              );
+              lastAnimatorReason = `Replicate: ${upstreamReasonShort(info)}`;
             }
-          } catch {
-            // Try next model slug
+          } catch (err) {
+            // Try next model slug — failure logged.
+            const info = logProviderError(
+              `replicate model lookup (${modelSlug})`,
+              err,
+            );
+            lastAnimatorReason = `Replicate: ${upstreamReasonShort(info)}`;
           }
         }
 
@@ -1009,6 +1054,7 @@ async function renderSingleSceneClip(params: {
               id: string;
               status: string;
               output?: string | string[];
+              error?: string | null;
               urls?: { get?: string };
             };
             const pollUrl =
@@ -1026,8 +1072,22 @@ async function renderSingleSceneClip(params: {
                 headers: { Authorization: `Bearer ${replicateToken}` },
                 signal: AbortSignal.timeout(10000),
               });
-              if (!pollRes.ok) break;
+              if (!pollRes.ok) {
+                logProviderError(
+                  'replicate prediction poll',
+                  new Error(`HTTP ${pollRes.status}`),
+                );
+                break;
+              }
               pred = (await pollRes.json()) as typeof pred;
+            }
+
+            if (pred.status === 'failed' || pred.status === 'canceled') {
+              const info = logProviderError(
+                'replicate sadtalker prediction',
+                new Error(pred.error || `prediction ${pred.status}`),
+              );
+              lastAnimatorReason = `Replicate: ${upstreamReasonShort(info)}`;
             }
 
             const outputUrl = Array.isArray(pred.output) ? pred.output[0] : pred.output;
@@ -1035,6 +1095,12 @@ async function renderSingleSceneClip(params: {
               const videoRes = await fetch(outputUrl, {
                 signal: AbortSignal.timeout(25000),
               });
+              if (!videoRes.ok) {
+                logProviderError(
+                  'replicate sadtalker result download',
+                  new Error(`HTTP ${videoRes.status}`),
+                );
+              }
               if (videoRes.ok) {
                 const rawSadTalkerPath = `${sceneMp4Path}.sadtalker.mp4`;
                 const normalizedCandPath = `${sceneMp4Path}.cand.mp4`;
@@ -1104,10 +1170,22 @@ async function renderSingleSceneClip(params: {
                 }
               }
             }
+          } else {
+            const errBody = await createPredRes.text().catch(() => '');
+            const info = logProviderError(
+              'replicate create prediction',
+              new Error(
+                `HTTP ${createPredRes.status}${errBody ? `: ${errBody}` : ''}`,
+              ),
+            );
+            lastAnimatorReason = `Replicate: ${upstreamReasonShort(info)}`;
           }
         }
-      } catch {
-        // Automatic fallback to Wav2Lip / built-in overlay animator
+      } catch (err) {
+        // Automatic fallback to Wav2Lip / built-in overlay animator —
+        // failure logged + reason kept for the loud error.
+        const info = logProviderError('replicate sadtalker animator', err);
+        lastAnimatorReason = `Replicate: ${upstreamReasonShort(info)}`;
       }
     }
 
@@ -1131,6 +1209,13 @@ async function renderSingleSceneClip(params: {
           body: form,
           signal: AbortSignal.timeout(25000),
         });
+        if (!res.ok) {
+          const info = logProviderError(
+            'wav2lip animator',
+            new Error(`HTTP ${res.status}`),
+          );
+          lastAnimatorReason = `Wav2Lip: ${upstreamReasonShort(info)}`;
+        }
         if (res.ok) {
           const videoBuf = Buffer.from(await res.arrayBuffer());
           const candidatePath = `${sceneMp4Path}.cand.mp4`;
@@ -1153,8 +1238,11 @@ async function renderSingleSceneClip(params: {
             }
           }
         }
-      } catch {
-        // Automatic fallback to built-in landmark-locked lip-sync engine
+      } catch (err) {
+        // Automatic fallback to built-in landmark-locked lip-sync engine —
+        // failure logged + reason kept for the loud error.
+        const info = logProviderError('wav2lip animator', err);
+        lastAnimatorReason = `Wav2Lip: ${upstreamReasonShort(info)}`;
       }
     }
 
@@ -1166,7 +1254,7 @@ async function renderSingleSceneClip(params: {
       // overlay path below runs only when the owner explicitly enabled
       // DVA_ALLOW_OVERLAY_FALLBACK=1 on the server.
       throw new Error(
-        'تعذر تحريك الراوي بمحرك SadTalker — لن يتم تسليم مشهد راوي بصورة ثابتة. تحقق من مفاتيح التحريك (HF_TOKEN أو REPLICATE_API_TOKEN) ومفتاح Gemini في لوحة المالك (الأدمن) ثم حاول مرة أخرى.',
+        `تعذر تحريك الراوي بمحرك SadTalker — لن يتم تسليم مشهد راوي بصورة ثابتة${lastAnimatorReason ? ` (آخر سبب: ${lastAnimatorReason})` : ''}. تحقق من مفاتيح التحريك (HF_TOKEN أو REPLICATE_API_TOKEN) ومفتاح Gemini في لوحة المالك (الأدمن) ثم حاول مرة أخرى.`,
       );
     }
 

@@ -32,6 +32,12 @@ import {
 } from './server/auth.ts';
 import { assertPathInside, db, RENDERS_DIR } from './server/db.ts';
 import {
+  clearKeyCheck,
+  recordKeyCheck,
+  serviceKeyChecks,
+  testServiceKey,
+} from './server/keyValidation.ts';
+import {
   initServiceKeys,
   isServiceKeyName,
   serviceKeyStatus,
@@ -465,7 +471,7 @@ app.get(
   authenticateMiddleware,
   requireAdminMiddleware,
   (_req, res) => {
-    res.json({ keys: serviceKeyStatus() });
+    res.json({ keys: serviceKeyStatus(), checks: serviceKeyChecks() });
   },
 );
 
@@ -473,7 +479,7 @@ app.post(
   '/api/admin/service-keys',
   authenticateMiddleware,
   requireAdminMiddleware,
-  (req, res) => {
+  async (req, res) => {
     const { name, value } = req.body as { name?: unknown; value?: unknown };
     if (!isServiceKeyName(name)) {
       res.status(400).json({ error: 'اسم مفتاح غير مدعوم.' });
@@ -491,7 +497,22 @@ app.post(
       res.status(500).json({ error: 'تعذر حفظ المفتاح على الخادم.' });
       return;
     }
-    res.json({ ok: true, keys: serviceKeyStatus() });
+    // v1.1.5: a save is immediately followed by a LIVE test of the key
+    // (one minimal real provider call), so the admin sees «المفتاح شغال»
+    // or the exact sanitized reason it was rejected — not a silent save.
+    if (!value.trim()) {
+      clearKeyCheck(name);
+      res.json({ ok: true, keys: serviceKeyStatus(), checks: serviceKeyChecks(), test: null });
+      return;
+    }
+    const test = await testServiceKey(name, value);
+    if (test) recordKeyCheck(name, test);
+    res.json({
+      ok: true,
+      keys: serviceKeyStatus(),
+      checks: serviceKeyChecks(),
+      test: test ? { name, ...test } : null,
+    });
   },
 );
 

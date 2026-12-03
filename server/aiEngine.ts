@@ -4,6 +4,10 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { promisify } from 'node:util';
 import {
+  logProviderError,
+  upstreamReasonShort,
+} from './providerErrors.ts';
+import {
   BUILTIN_VOICES,
   getCustomVoiceDecryptedAudio,
   getToneDirective,
@@ -176,8 +180,10 @@ export async function analyzeFaceLockProfile(
               : defaultLandmarks.mouthWidth,
         };
       }
-    } catch {
-      // Safe fallback to normalized portrait geometry
+    } catch (err) {
+      // Safe fallback to normalized portrait geometry — but log WHY
+      // Gemini vision failed so a bad key is visible in the server log.
+      logProviderError('gemini face-lock vision analysis', err);
     }
 
     try {
@@ -198,8 +204,9 @@ export async function analyzeFaceLockProfile(
         ],
       });
       embeddingVector = embResp.embeddings?.[0]?.values?.slice(0, 32);
-    } catch {
-      // Optional embedding fallback
+    } catch (err) {
+      // Optional embedding fallback — logged for diagnosis.
+      logProviderError('gemini face embedding', err);
     }
   }
 
@@ -262,15 +269,17 @@ export async function verifyFaceIdentityConsistency(
       score: typeof parsed.score === 'number' ? parsed.score : 0.9,
       reason: parsed.reason || 'تم فحص الهوية البصرية',
     };
-  } catch {
+  } catch (err) {
     // FAIL-CLOSED (owner's #1 rule: the face must NEVER change). If the
     // identity check itself errors, the candidate is REJECTED and the
     // pipeline falls back to the locked original photo — never accept an
-    // unverified face with an invented score.
+    // unverified face with an invented score. v1.1.5: the upstream reason
+    // is logged and appended so a dead Gemini key is diagnosable here too.
+    const info = logProviderError('gemini face-identity verification', err);
     return {
       matched: false,
       score: 0,
-      reason: 'تعذر التحقق من الهوية البصرية، تم رفض النتيجة والإبقاء على الصورة الأصلية المقفولة',
+      reason: `تعذر التحقق من الهوية البصرية، تم رفض النتيجة والإبقاء على الصورة الأصلية المقفولة (السبب من جوجل: ${upstreamReasonShort(info)})`,
     };
   }
 }
@@ -282,23 +291,30 @@ export async function transcribeEgyptianArabic(
   if (!ai) {
     throw new Error('خدمة النسخ الصوتي غير مهيأة حالياً.');
   }
-  const resp = await ai.models.generateContent({
-    model: 'gemini-3.5-transcribe',
-    contents: {
-      parts: [
-        {
-          inlineData: {
-            mimeType: mimeType || 'audio/webm',
-            data: audioBuffer.toString('base64'),
+  try {
+    const resp = await ai.models.generateContent({
+      model: 'gemini-3.5-transcribe',
+      contents: {
+        parts: [
+          {
+            inlineData: {
+              mimeType: mimeType || 'audio/webm',
+              data: audioBuffer.toString('base64'),
+            },
           },
-        },
-        {
-          text: 'انسخ هذا الكلام الصوتي إلى نص عربي باللهجة المصرية الشعبية بدقة عالية وبدون أي كلمات إنجليزية.',
-        },
-      ],
-    },
-  });
-  return (resp.text || '').trim();
+          {
+            text: 'انسخ هذا الكلام الصوتي إلى نص عربي باللهجة المصرية الشعبية بدقة عالية وبدون أي كلمات إنجليزية.',
+          },
+        ],
+      },
+    });
+    return (resp.text || '').trim();
+  } catch (err) {
+    const info = logProviderError('gemini transcription', err);
+    throw new Error(
+      `تعذّر تحويل الصوت لنص بمحرك Gemini (السبب من جوجل: ${upstreamReasonShort(info)}).`,
+    );
+  }
 }
 
 export async function analyzeUploadedVoiceProfile(params: {
@@ -383,7 +399,8 @@ export async function analyzeUploadedVoiceProfile(params: {
         'Expressive colloquial Egyptian Arabic voice matching uploaded sample.',
       timbreNotes: parsed.timbreNotes || 'تم استنساخ البصمة الصوتية بنجاح',
     };
-  } catch {
+  } catch (err) {
+    logProviderError('gemini voice-profile analysis', err);
     return {
       ...fallback,
       styleDescription:
@@ -545,9 +562,13 @@ ${params.storyText}
     });
 
     parsed = JSON.parse(resp.text || '[]');
-  } catch {
+  } catch (err) {
+    // v1.1.5: never swallow the upstream error again — log the full
+    // Gemini status/message server-side and carry the sanitized reason
+    // into the user-facing error so a bad key is self-diagnosing.
+    const info = logProviderError('gemini scene-generation (gemini-4-hydrogen)', err);
     throw new Error(
-      'تعذّر توليد سيناريو القصة بمحرك Gemini — تحقق من مفتاح Gemini في لوحة المالك (الأدمن) ومن اتصال الإنترنت، ثم حاول مرة أخرى.',
+      `تعذّر توليد سيناريو القصة بمحرك Gemini (السبب من جوجل: ${upstreamReasonShort(info)}) — تحقق من مفتاح Gemini في لوحة المالك (الأدمن) ومن اتصال الإنترنت، ثم حاول مرة أخرى.`,
     );
   }
 
@@ -581,7 +602,7 @@ export async function synthesizeEgyptianSpeechWav(params: {
   tone: string;
   ownerCodeId: string;
   outputWavPath: string;
-}): Promise<{ durationSec: number; provider: string }> {
+}): Promise<{ durationSec: number; provider: string; lastErrorReason?: string }> {
   const builtin = BUILTIN_VOICES.find((v) => v.id === params.voiceId);
   let customProfile:
     | {
@@ -630,6 +651,10 @@ export async function synthesizeEgyptianSpeechWav(params: {
     if (fs.existsSync(inputWav)) fs.unlinkSync(inputWav);
   };
 
+  // Sanitized reason of the most recent REAL provider failure, surfaced
+  // by the caller when every real TTS provider failed (v1.1.5).
+  let lastErrorReason: string | undefined;
+
   // Attempt 1 & 2: Gemini 3.8 TTS Free Tier models
   if (ttsAi) {
     const models = ['gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts'] as const;
@@ -673,8 +698,14 @@ export async function synthesizeEgyptianSpeechWav(params: {
           const dur = await probeMediaDurationSec(params.outputWavPath);
           return { durationSec: dur, provider: modelName };
         }
-      } catch {
-        // Auto-fallback to next TTS model/provider
+        lastErrorReason = 'Gemini TTS رد من غير صوت';
+        console.error(
+          `[provider-error] gemini tts (${modelName}): response contained no audio data`,
+        );
+      } catch (err) {
+        // Auto-fallback to next TTS model/provider — but log the reason.
+        const info = logProviderError(`gemini tts (${modelName})`, err);
+        lastErrorReason = `Gemini: ${upstreamReasonShort(info)}`;
       }
     }
   }
@@ -705,8 +736,16 @@ export async function synthesizeEgyptianSpeechWav(params: {
         const dur = await probeMediaDurationSec(params.outputWavPath);
         return { durationSec: dur, provider: 'elevenlabs-fallback' };
       }
-    } catch {
-      // Continue to local WAV synthesizer fallback
+      const errBody = await voiceRes.text().catch(() => '');
+      const info = logProviderError(
+        'elevenlabs tts',
+        new Error(`HTTP ${voiceRes.status}${errBody ? `: ${errBody}` : ''}`),
+      );
+      lastErrorReason = `ElevenLabs: ${upstreamReasonShort({ ...info, status: voiceRes.status })}`;
+    } catch (err) {
+      // Continue to local WAV synthesizer fallback — reason logged.
+      const info = logProviderError('elevenlabs tts', err);
+      lastErrorReason = `ElevenLabs: ${upstreamReasonShort(info)}`;
     }
   }
 
@@ -728,7 +767,7 @@ export async function synthesizeEgyptianSpeechWav(params: {
     '24000',
     params.outputWavPath,
   ]);
-  return { durationSec: fallbackDur, provider: 'local-cadence-fallback' };
+  return { durationSec: fallbackDur, provider: 'local-cadence-fallback', lastErrorReason };
 }
 
 export async function generateBRollVisualImage(params: {
@@ -755,8 +794,9 @@ export async function generateBRollVisualImage(params: {
       if (tr.text?.trim()) {
         englishPrompt = tr.text.trim();
       }
-    } catch {
-      // Keep original prompt
+    } catch (err) {
+      // Keep original prompt — failure logged for diagnosis.
+      logProviderError('gemini b-roll prompt translation', err);
     }
   }
 
@@ -782,9 +822,16 @@ export async function generateBRollVisualImage(params: {
           fs.writeFileSync(params.outputImagePath, buf);
           return { provider: 'huggingface-free-flux' };
         }
+      } else {
+        const errBody = await hfRes.text().catch(() => '');
+        logProviderError(
+          'huggingface flux image generation',
+          new Error(`HTTP ${hfRes.status}${errBody ? `: ${errBody}` : ''}`),
+        );
       }
-    } catch {
-      // Fallback to Pollinations
+    } catch (err) {
+      // Fallback to Pollinations — failure logged for diagnosis.
+      logProviderError('huggingface flux image generation', err);
     }
   }
 
@@ -803,9 +850,15 @@ export async function generateBRollVisualImage(params: {
           fs.writeFileSync(params.outputImagePath, buf);
           return { provider: `pollinations-free-seed-${seed}` };
         }
+      } else if (attempt === 3) {
+        logProviderError(
+          'pollinations image generation',
+          new Error(`HTTP ${res.status}`),
+        );
       }
-    } catch {
-      // Retry next seed before falling back
+    } catch (err) {
+      // Retry next seed before falling back; log the final failure.
+      if (attempt === 3) logProviderError('pollinations image generation', err);
     }
   }
 
