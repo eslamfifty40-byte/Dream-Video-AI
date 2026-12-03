@@ -1,0 +1,1 @@
+{"forwardPorts":[7860],"image":"mcr.microsoft.com/devcontainers/universal:2","name":"Dream Video AI","portsAttributes":{"7860":{"label":"Dream Video AI","onAutoForward":"ignore"}},"postStartCommand":"bash scripts/codespace-start.sh","remoteUser":"codespace"}
