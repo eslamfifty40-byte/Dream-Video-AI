@@ -16,6 +16,8 @@ import {
 import {
   getTextModelChain,
   getTtsModelChain,
+  noteGeminiModelFailure,
+  noteGeminiModelSuccess,
 } from './geminiModels.ts';
 import {
   BUILTIN_VOICES,
@@ -109,9 +111,14 @@ async function generateWithTextModelChain<T>(
   for (let i = 0; i < chain.length; i++) {
     const model = chain[i];
     try {
-      return await makeRequest(model);
+      const result = await makeRequest(model);
+      noteGeminiModelSuccess(model, 'text');
+      return result;
     } catch (err) {
       lastErr = err;
+      // Chain hygiene (v1.2.0): a 429-quota / terminal-503 outcome
+      // cools this model down for the next walks too.
+      noteGeminiModelFailure(model, err);
       const info = describeProviderError(err);
       if (
         info.code === 'API_KEY_INVALID' ||
@@ -510,6 +517,29 @@ export async function analyzeUploadedVoiceProfile(params: {
   }
 }
 
+/** Scene-count target for a video length (~8.3s per scene, 4..220). */
+export function computeTargetSceneCount(totalTargetSec: number): number {
+  return Math.max(4, Math.min(220, Math.round(totalTargetSec / 8.3)));
+}
+
+/**
+ * Sane acceptance minimum for generated scenes (v1.2.0): a generation
+ * that accumulates at least this many scenes is usable — the duration
+ * calibration stretches them to the chosen length. Below it, the story
+ * would be too thin and generation fails loudly WITH the numbers.
+ */
+export function computeMinAcceptableScenes(targetSceneCount: number): number {
+  return Math.max(3, Math.floor(targetSceneCount * 0.6));
+}
+
+type RawGeneratedScene = {
+  type?: string;
+  text?: string;
+  tone?: string;
+  visualPrompt?: string;
+  durationSec?: number;
+};
+
 export async function generateFullLengthScenes(params: {
   storyText: string;
   genre: string;
@@ -518,10 +548,7 @@ export async function generateFullLengthScenes(params: {
 }): Promise<GeneratedScene[]> {
   const totalTargetSec = Math.round(params.targetDurationSec);
   // Internally split the video into coherent ~8s scenes (narrator + B-roll intercut)
-  const targetSceneCount = Math.max(
-    4,
-    Math.min(220, Math.round(totalTargetSec / 8.3)),
-  );
+  const targetSceneCount = computeTargetSceneCount(totalTargetSec);
 
   const normalizeScenes = (
     rawScenes: Array<{
@@ -609,12 +636,54 @@ export async function generateFullLengthScenes(params: {
     );
   }
 
-  const minAcceptableScenes = Math.max(
-    3,
-    Math.floor(targetSceneCount * 0.6),
-  );
+  const minAcceptableScenes = computeMinAcceptableScenes(targetSceneCount);
 
-  const prompt = `أنت مخرج وسيناريست محترف بتكتب قصص كاملة باللهجة المصرية الشعبية الأصيلة فقط (عامية مصرية قاهرية 100% — ممنوع تماماً الفصحى وممنوع أي حروف أو كلمات إنجليزية في نص الكلام).
+  // CHUNKED GENERATION (v1.2.0): one giant generateContent call was
+  // all-or-nothing — when it finally succeeded on a fallback model it
+  // could still return too few scenes and the whole story was refused
+  // («لم يُنتج مشاهد كافية»). Now the story is generated in sequential
+  // parts of ~9 scenes; each part is asked for its own chunk with the
+  // story-so-far as context, parts ACCUMULATE, a short part gets ONE
+  // corrective follow-up for the missing remainder, and acceptance is
+  // judged on the accumulated total against the sane minimum — with
+  // every count logged (target / per-part / accumulated / decision).
+  const SCENE_CHUNK_SIZE = 9;
+  const partSizes: number[] = [];
+  for (let left = targetSceneCount; left > 0; left -= SCENE_CHUNK_SIZE) {
+    partSizes.push(Math.min(SCENE_CHUNK_SIZE, left));
+  }
+
+  const priorContextBlock = (prior: RawGeneratedScene[]): string => {
+    if (prior.length === 0) return '';
+    const tail = prior.slice(-3);
+    const lines = tail
+      .map(
+        (s, i) =>
+          `- مشهد ${prior.length - tail.length + i + 1}: ${(s.text || '').trim()}`,
+      )
+      .join('\n');
+    return `\nآخر مشاهد اتكتبت من القصة (كمّل من بعدها مباشرة، وممنوع تكرار أي حدث أو جملة منها أو من أي مشهد قبلها):\n${lines}\n`;
+  };
+
+  const buildPartPrompt = (
+    partIndex: number,
+    wantCount: number,
+    prior: RawGeneratedScene[],
+  ): string => {
+    const partCount = partSizes.length;
+    const startNo = prior.length + 1;
+    const endNo = prior.length + wantCount;
+    let chunkDirective: string;
+    if (partCount === 1) {
+      chunkDirective = `قسّم القصة داخلياً إلى حوالي ${targetSceneCount} مشاهد مترابطة بتسلسل درامي مشوّق يملأ ${totalTargetSec} ثانية كاملة (كل مشهد من 7 إلى 10 ثواني)، من البداية للتصاعد للذروة للحل والنهاية الكاملة.`;
+    } else if (partIndex === 0) {
+      chunkDirective = `ده الجزء ${partIndex + 1} من ${partCount} من القصة: اكتب أول ${wantCount} مشاهد فقط (المشاهد من 1 إلى ${endNo}) — بداية القصة والتشويق الأول، وسيب الأحداث مفتوحة عشان الأجزاء اللي جاية تكمّلها (ممنوع تختم القصة هنا).`;
+    } else if (partIndex === partCount - 1) {
+      chunkDirective = `ده الجزء ${partIndex + 1} الأخير من ${partCount} من القصة: اكتب ${wantCount} مشاهد جديدة فقط (المشاهد من ${startNo} إلى ${endNo}) تكمّل القصة من حيث انتهت، واختمها بنهاية كاملة ومرضية في المشهد الأخير.`;
+    } else {
+      chunkDirective = `ده الجزء ${partIndex + 1} من ${partCount} من القصة: اكتب ${wantCount} مشاهد جديدة فقط (المشاهد من ${startNo} إلى ${endNo}) تكمّل القصة من حيث انتهت وتطوّر الأحداث للتصاعد، من غير ما تختم القصة (الخاتمة في الجزء الأخير).`;
+    }
+    return `أنت مخرج وسيناريست محترف بتكتب قصص كاملة باللهجة المصرية الشعبية الأصيلة فقط (عامية مصرية قاهرية 100% — ممنوع تماماً الفصحى وممنوع أي حروف أو كلمات إنجليزية في نص الكلام).
 
 فكرة القصة من المستخدم:
 """
@@ -622,13 +691,13 @@ ${params.storyText}
 """
 
 النوع الفني: ${params.genre}
-المدة النهائية المطلوبة للفيديو بالكامل: ${totalTargetSec} ثانية بالتمام.
+المدة النهائية المطلوبة للفيديو بالكامل: ${totalTargetSec} ثانية بالتمام، وعدد مشاهد القصة كلها حوالي ${targetSceneCount} مشهد.
 قواعد صارمة لمنع التكرار والحشو:
 - يُمنع منعاً باتاً تكرار أي جملة أو إعادة صياغة نفس الفكرة أو استخدام أي عبارات حشو متكررة.
 - كل مشهد لازم يقدّم حدث جديد أو تفصيلة بصرية أو حوار جديد بيدفع القصة للأمام من البداية للتصاعد للذروة للحل.
-
+${priorContextBlock(prior)}
 المطلوب:
-قسّم القصة داخلياً إلى حوالي ${targetSceneCount} مشاهد مترابطة بتسلسل درامي مشوّق يملأ ${totalTargetSec} ثانية كاملة (كل مشهد من 7 إلى 10 ثواني).
+${chunkDirective}
 بدّل بذكاء بين مشاهد "narrator" (الراوي يحكي قدام الكاميرا بتعبيرات وجهه) ومشاهد "broll" (لقطات سينمائية مصوّرة للأحداث والراوي مستمر في الحكي فوقها)، بحيث يرجع الراوي كل شوية زي مونتاج يوتيوب وتيك توك الاحترافي.
 لكل مشهد اكتب:
 - type: "narrator" أو "broll"
@@ -636,113 +705,226 @@ ${params.storyText}
 - tone: واحدة فقط من: "هادي" | "رعب" | "حماسي" | "حزين" | "بيهمس" | "بيضحك" | "بيصرخ"
 - visualPrompt: وصف تفصيلي فريد للمشهد البصري بالعربية لو كان broll (أو تعبير وجه الراوي لو كان narrator)
 - durationSec: رقم من 7 إلى 10.`;
+  };
 
-  // v1.1.6 resilience semantics, v1.1.7 discovered chain: the models
-  // tried here are the ones ListModels (v1beta) says THIS key can use
-  // (see geminiModels.ts) — never a hardcoded list Google may have
-  // retired for new accounts. A single model can stay overloaded
-  // (persistent 503) while the key itself is fine, so each model gets
-  // only a couple of quick transient retries and then the next model
-  // is tried. Key/permission failures are identical for every model
-  // and fail fast. The final error keeps the sanitized upstream
-  // reason (v1.1.5 rule).
-  const client = ai;
-  const modelChain = await getTextModelChain();
-  let parsed: unknown = undefined;
-  let generated = false;
-  let lastReason = '';
-  let lastWasTransient = false;
+  const buildRemainderPrompt = (
+    missingCount: number,
+    prior: RawGeneratedScene[],
+  ): string => `أنت مخرج وسيناريست محترف بتكتب قصص كاملة باللهجة المصرية الشعبية الأصيلة فقط (عامية مصرية قاهرية 100% — ممنوع الفصحى وممنوع أي كلمات إنجليزية في نص الكلام).
 
-  for (const model of modelChain) {
-    try {
-      const resp = await withGeminiRetry(
-        `gemini scene-generation (${model})`,
-        () =>
-          client.models.generateContent({
-            model,
-            contents: prompt,
-            config: {
-              // thinkingLevel exists on gemini-4-hydrogen + the
-              // Gemini 3.x models; older fallbacks reject it, so it
-              // is only sent where supported.
-              ...(model === 'gemini-4-hydrogen' || model.startsWith('gemini-3-')
-                ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
-                : {}),
-              responseMimeType: 'application/json',
-              responseSchema: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    type: { type: Type.STRING },
-                    text: { type: Type.STRING },
-                    tone: { type: Type.STRING },
-                    visualPrompt: { type: Type.STRING },
-                    durationSec: { type: Type.NUMBER },
+فكرة القصة من المستخدم:
+"""
+${params.storyText}
+"""
+
+النوع الفني: ${params.genre}
+القصة اتكتب منها ${prior.length} مشهد ولسه ناقصها ${missingCount} مشاهد عشان تكتمل.
+${priorContextBlock(prior)}
+المطلوب: اكتب ${missingCount} مشاهد جديدة فقط تكمّل القصة من آخر مشهد وتدفعها لقدام بأحداث جديدة تماماً (ممنوع تكرار أي حدث أو جملة سابقة)، وبدّل بين "narrator" و"broll" زي المونتاج الاحترافي.
+لكل مشهد اكتب:
+- type: "narrator" أو "broll"
+- text: جملتين فريدتين باللهجة المصرية الشعبية (حوالي 18-28 كلمة، بدون أي تكرار).
+- tone: واحدة فقط من: "هادي" | "رعب" | "حماسي" | "حزين" | "بيهمس" | "بيضحك" | "بيصرخ"
+- visualPrompt: وصف تفصيلي فريد للمشهد البصري بالعربية
+- durationSec: رقم من 7 إلى 10.`;
+
+  // One chain walk for ONE part (v1.2.0): walks the discovered model
+  // chain under a shared ~90s deadline — a single part can never burn
+  // minutes on quota Retry-After sleeps again (the 2026-12-03 live log
+  // walked 503s and 60s quota waits across 15 models). Per-model
+  // transient retries stay short (maxAttempts 2, Retry-After capped at
+  // ~10s); 429/terminal-503 outcomes cool the model down via chain
+  // hygiene; key/permission failures abort immediately. Returns a
+  // result object instead of throwing so the caller can accumulate the
+  // parts that DID succeed and judge the total at the end.
+  const SCENE_WALK_BUDGET_MS = 90_000;
+  type SceneChainResult =
+    | { ok: true; scenes: RawGeneratedScene[] }
+    | {
+        ok: false;
+        kind: 'key' | 'exhausted';
+        reason: string;
+        lastWasTransient: boolean;
+      };
+
+  const callSceneChain = async (
+    promptText: string,
+  ): Promise<SceneChainResult> => {
+    const client = ai;
+    if (!client) {
+      return {
+        ok: false,
+        kind: 'key',
+        reason: 'GEMINI_API_KEY missing',
+        lastWasTransient: false,
+      };
+    }
+    const deadline = Date.now() + SCENE_WALK_BUDGET_MS;
+    const modelChain = await getTextModelChain();
+    let lastReason = '';
+    let lastWasTransient = false;
+    for (const model of modelChain) {
+      if (Date.now() >= deadline) {
+        console.log(
+          `[gemini] scene-generation chain walk hit its ${Math.round(SCENE_WALK_BUDGET_MS / 1000)}s budget — stopping the walk`,
+        );
+        break;
+      }
+      try {
+        const resp = await withGeminiRetry(
+          `gemini scene-generation (${model})`,
+          () =>
+            client.models.generateContent({
+              model,
+              contents: promptText,
+              config: {
+                // thinkingLevel exists on gemini-4-hydrogen + the
+                // Gemini 3.x models; older fallbacks reject it, so it
+                // is only sent where supported.
+                ...(model === 'gemini-4-hydrogen' || model.startsWith('gemini-3-')
+                  ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+                  : {}),
+                responseMimeType: 'application/json',
+                responseSchema: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      type: { type: Type.STRING },
+                      text: { type: Type.STRING },
+                      tone: { type: Type.STRING },
+                      visualPrompt: { type: Type.STRING },
+                      durationSec: { type: Type.NUMBER },
+                    },
                   },
                 },
               },
-            },
-          }),
-        { maxAttempts: 2 },
-      );
-      parsed = JSON.parse(resp.text || '[]');
-      console.log(
-        `[gemini] scene-generation succeeded with model ${model}`,
-      );
-      generated = true;
-      break;
-    } catch (err) {
-      const info = logProviderError(`gemini scene-generation (${model})`, err);
-      if (
-        info.code === 'API_KEY_INVALID' ||
-        info.code === 'PERMISSION_DENIED' ||
-        info.status === 401
-      ) {
-        throw new Error(
-          `تعذّر توليد سيناريو القصة بمحرك Gemini (السبب من جوجل: ${upstreamReasonShort(info)}) — تحقق من مفتاح Gemini في لوحة المالك (الأدمن) ومن اتصال الإنترنت، ثم حاول مرة أخرى.`,
+            }),
+          { maxAttempts: 2, deadlineMs: deadline, maxRetryAfterMs: 10_000 },
         );
-      }
-      // 404 (model does not exist) or an overload that outlived its
-      // retries: remember the reason and move to the next model.
-      if (isModelNotFoundError(err)) {
+        const parsedPart: unknown = JSON.parse(resp.text || '[]');
+        noteGeminiModelSuccess(model, 'text');
         console.log(
-          `[gemini] scene-generation model ${model} not found — moving to the next model in the chain`,
+          `[gemini] scene-generation succeeded with model ${model}`,
+        );
+        return {
+          ok: true,
+          scenes: Array.isArray(parsedPart)
+            ? (parsedPart as RawGeneratedScene[])
+            : [],
+        };
+      } catch (err) {
+        const info = logProviderError(`gemini scene-generation (${model})`, err);
+        if (
+          info.code === 'API_KEY_INVALID' ||
+          info.code === 'PERMISSION_DENIED' ||
+          info.status === 401
+        ) {
+          return {
+            ok: false,
+            kind: 'key',
+            reason: upstreamReasonShort(info),
+            lastWasTransient: false,
+          };
+        }
+        // 404 (model does not exist) or an overload/quota failure that
+        // outlived its retries: cool the model down if it qualifies,
+        // remember the reason, and move to the next model.
+        noteGeminiModelFailure(model, err);
+        if (isModelNotFoundError(err)) {
+          console.log(
+            `[gemini] scene-generation model ${model} not found — moving to the next model in the chain`,
+          );
+        }
+        lastReason = upstreamReasonShort(info);
+        lastWasTransient = isTransientGeminiError(err);
+      }
+    }
+    return { ok: false, kind: 'exhausted', reason: lastReason, lastWasTransient };
+  };
+
+  console.log(
+    `[scenes] generation started: target ${targetSceneCount} scenes for ${totalTargetSec}s, minimum acceptable ${minAcceptableScenes}, parts ${partSizes.join('+')}`,
+  );
+
+  const accumulated: RawGeneratedScene[] = [];
+  let keyFailureReason = '';
+  let lastChainReason = '';
+  let lastChainWasTransient = false;
+
+  for (let p = 0; p < partSizes.length; p++) {
+    const want = partSizes[p];
+    const res = await callSceneChain(buildPartPrompt(p, want, accumulated));
+    if (!res.ok) {
+      if (res.kind === 'key') {
+        keyFailureReason = res.reason;
+        break;
+      }
+      lastChainReason = res.reason;
+      lastChainWasTransient = res.lastWasTransient;
+      console.error(
+        `[scenes] part ${p + 1}/${partSizes.length}: chain exhausted (${res.reason}) — accumulated so far ${accumulated.length}/${targetSceneCount}; continuing with the next part`,
+      );
+      continue;
+    }
+    accumulated.push(...res.scenes);
+    console.log(
+      `[scenes] part ${p + 1}/${partSizes.length}: requested ${want}, got ${res.scenes.length} (accumulated ${accumulated.length}/${targetSceneCount})`,
+    );
+    // A part that under-delivers gets ONE corrective follow-up asking
+    // only for the missing remainder — never a total failure.
+    const missing = want - res.scenes.length;
+    if (missing >= 2) {
+      const fix = await callSceneChain(
+        buildRemainderPrompt(missing, accumulated),
+      );
+      if (fix.ok) {
+        accumulated.push(...fix.scenes);
+        console.log(
+          `[scenes] part ${p + 1} corrective follow-up: requested ${missing}, got ${fix.scenes.length} (accumulated ${accumulated.length}/${targetSceneCount})`,
+        );
+      } else if (fix.kind === 'key') {
+        keyFailureReason = fix.reason;
+        break;
+      } else {
+        lastChainReason = fix.reason;
+        lastChainWasTransient = fix.lastWasTransient;
+        console.error(
+          `[scenes] part ${p + 1} corrective follow-up failed (${fix.reason}) — keeping the accumulated scenes`,
         );
       }
-      lastReason = upstreamReasonShort(info);
-      lastWasTransient = isTransientGeminiError(err);
     }
   }
 
-  if (!generated) {
-    if (lastWasTransient) {
+  if (keyFailureReason) {
+    throw new Error(
+      `تعذّر توليد سيناريو القصة بمحرك Gemini (السبب من جوجل: ${keyFailureReason}) — تحقق من مفتاح Gemini في لوحة المالك (الأدمن) ومن اتصال الإنترنت، ثم حاول مرة أخرى.`,
+    );
+  }
+
+  console.log(
+    `[scenes] generation finished: obtained ${accumulated.length} scenes, target ${targetSceneCount}, minimum ${minAcceptableScenes}`,
+  );
+
+  // Loud failure ONLY when the accumulated total is below the sane
+  // minimum — and the message carries the actual numbers.
+  if (accumulated.length < minAcceptableScenes) {
+    if (lastChainWasTransient) {
       throw new Error(
-        `تعذّر توليد سيناريو القصة بمحرك Gemini — جوجل مضغوطة دلوقتي (السبب من جوجل: ${lastReason}) — جرّبنا تلقائياً مرات وبأكتر من نموذج، حاول بعد دقيقة.`,
+        `تعذّر توليد سيناريو القصة بمحرك Gemini — جوجل مضغوطة دلوقتي (السبب من جوجل: ${lastChainReason}) — اتجمع ${accumulated.length} مشهد فقط من ${targetSceneCount} مطلوبة (الحد الأدنى ${minAcceptableScenes})، حاول بعد دقيقة.`,
       );
     }
     throw new Error(
-      `تعذّر توليد سيناريو القصة بمحرك Gemini (السبب من جوجل: ${lastReason}) — تحقق من مفتاح Gemini في لوحة المالك (الأدمن) ومن اتصال الإنترنت، ثم حاول مرة أخرى.`,
+      `محرك Gemini أنتج ${accumulated.length} مشهد فقط من ${targetSceneCount} مطلوبة لبناء القصة (الحد الأدنى للقبول ${minAcceptableScenes} مشهد) — حاول مرة أخرى، وإذا تكرر الأمر فراجع مفتاح Gemini في لوحة المالك (الأدمن).`,
     );
   }
 
-  if (!Array.isArray(parsed) || parsed.length < minAcceptableScenes) {
-    throw new Error(
-      'محرك Gemini لم يُنتج مشاهد كافية لبناء القصة — حاول مرة أخرى، وإذا تكرر الأمر فراجع مفتاح Gemini في لوحة المالك (الأدمن).',
-    );
-  }
-
-  return normalizeScenes(
-    parsed as Array<{
-      type?: string;
-      text?: string;
-      tone?: string;
-      visualPrompt?: string;
-      durationSec?: number;
-    }>,
+  console.log(
+    `[scenes] ACCEPTED: ${accumulated.length} scenes (target ${targetSceneCount}, minimum ${minAcceptableScenes})`,
   );
-}
 
+  return normalizeScenes(accumulated.slice(0, targetSceneCount));
+}
 /**
  * Generates Egyptian Arabic speech WAV with automatic Free-Tier Fallback Chain:
  * 1) Gemini TTS models DISCOVERED for this key via ListModels (v1.1.7;
@@ -863,14 +1045,19 @@ export async function synthesizeEgyptianSpeechWav(params: {
             }
             return audio;
           },
-          { maxAttempts: 2 },
+          // v1.2.0: cap the quota Retry-After per model (~10s) — a
+          // quota-dead TTS model must not stall the render for 60s;
+          // chain hygiene cools it down instead.
+          { maxAttempts: 2, maxRetryAfterMs: 10_000 },
         );
 
+        noteGeminiModelSuccess(modelName, 'tts');
         fs.writeFileSync(rawTempWav, Buffer.from(base64Audio, 'base64'));
         await applyPitchAndNormalize(rawTempWav);
         const dur = await probeMediaDurationSec(params.outputWavPath);
         return { durationSec: dur, provider: modelName };
       } catch (err) {
+        noteGeminiModelFailure(modelName, err);
         // Auto-fallback to next TTS model/provider — but log the reason.
         if (
           err instanceof Error &&

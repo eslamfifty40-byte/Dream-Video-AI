@@ -125,16 +125,32 @@ function sleep(ms: number): Promise<void> {
 export interface GeminiRetryOptions {
   /** Total attempts including the first one. Default 4. */
   maxAttempts?: number;
+  /**
+   * Absolute epoch-ms deadline (v1.2.0): a retry whose sleep would cross
+   * the deadline is NOT taken — the terminal error is thrown instead.
+   * Callers walking a whole model chain pass one shared deadline so a
+   * single generation can never hang for many minutes on Retry-After
+   * sleeps (the 2026-12-03 live log burned minutes on 60s quota waits).
+   */
+  deadlineMs?: number;
+  /**
+   * Cap applied to a server-provided Retry-After (v1.2.0). Default is
+   * the historical 60s; chain walkers pass a small cap (~10s) so one
+   * quota-dead model cannot stall the whole walk — the model is cooled
+   * down by the chain hygiene layer instead and the next model is tried.
+   */
+  maxRetryAfterMs?: number;
 }
 
 /**
  * Run `fn` retrying ONLY transient Gemini failures with growing backoff
- * (2s → 5s → 10s → 20s, honoring Retry-After up to a 60s cap).
+ * (2s → 5s → 10s → 20s, honoring Retry-After up to the configured cap).
  *
  * Intermediate failures are logged via [provider-error] with the
  * attempt number; the terminal failure (non-transient, or attempts
- * exhausted) is rethrown WITHOUT logging so the caller logs it once
- * and builds the user-facing error.
+ * exhausted, or the next sleep would cross `deadlineMs`) is rethrown
+ * WITHOUT logging so the caller logs it once and builds the
+ * user-facing error.
  */
 export async function withGeminiRetry<T>(
   scope: string,
@@ -142,6 +158,10 @@ export async function withGeminiRetry<T>(
   opts?: GeminiRetryOptions,
 ): Promise<T> {
   const maxAttempts = Math.max(1, opts?.maxAttempts ?? 4);
+  const retryAfterCap = Math.max(
+    0,
+    opts?.maxRetryAfterMs ?? MAX_RETRY_DELAY_MS,
+  );
   let lastErr: unknown;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
@@ -158,10 +178,18 @@ export async function withGeminiRetry<T>(
       const backoff =
         GEMINI_BACKOFF_MS[Math.min(attempt - 1, GEMINI_BACKOFF_MS.length - 1)];
       const retryAfter = parseRetryAfterMs(err);
+      const retryAfterCapped =
+        retryAfter === null ? null : Math.min(retryAfter, retryAfterCap);
       const delay = Math.min(
         MAX_RETRY_DELAY_MS,
-        Math.max(backoff, retryAfter ?? 0),
+        Math.max(backoff, retryAfterCapped ?? 0),
       );
+      if (opts?.deadlineMs && Date.now() + delay > opts.deadlineMs) {
+        console.log(
+          `[gemini-retry] ${scope}: transient failure (${info.code}${info.status ? ` HTTP ${info.status}` : ''}) — NOT retrying: the ${Math.round(delay / 1000)}s wait would cross the chain-walk deadline`,
+        );
+        throw err;
+      }
       console.log(
         `[gemini-retry] ${scope}: transient failure (${info.code}${info.status ? ` HTTP ${info.status}` : ''}) — retry ${attempt + 1}/${maxAttempts} in ${Math.round(delay / 1000)}s`,
       );

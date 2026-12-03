@@ -73,6 +73,24 @@ function getStoredRefreshToken(): string | null {
   }
 }
 
+/**
+ * Arabic network-error message (v1.2.0): a failed fetch() throws a raw
+ * browser TypeError whose message is the English "Failed to fetch" —
+ * the owner saw exactly that in a red banner. Every fetch in this
+ * module is wrapped so a connection failure surfaces as this clear
+ * Arabic sentence instead, everywhere the studio shows err.message.
+ */
+export const NETWORK_ERROR_MESSAGE =
+  'تعذّر الاتصال بالخادم — تحقق من الإنترنت وحاول مرة أخرى';
+
+function toFriendlyNetworkError(err: unknown): Error {
+  if (err instanceof TypeError) return new Error(NETWORK_ERROR_MESSAGE);
+  if (err instanceof Error && /failed to fetch|networkerror|load failed/i.test(err.message)) {
+    return new Error(NETWORK_ERROR_MESSAGE);
+  }
+  return err instanceof Error ? err : new Error(NETWORK_ERROR_MESSAGE);
+}
+
 export async function apiFetch<T = unknown>(
   url: string,
   options: RequestInit = {},
@@ -87,11 +105,16 @@ export async function apiFetch<T = unknown>(
   }
   headers.set('X-Requested-With', 'XMLHttpRequest');
 
-  const res = await fetch(url, {
-    ...options,
-    headers,
-    credentials: 'include',
-  });
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      ...options,
+      headers,
+      credentials: 'include',
+    });
+  } catch (err) {
+    throw toFriendlyNetworkError(err);
+  }
 
   if (res.status === 401 && retryOnUnauthorized && !url.includes('/api/auth/')) {
     const refreshed = await tryRefreshSession();
@@ -166,7 +189,12 @@ export async function fetchAuthorizedBlobUrl(url: string): Promise<string> {
   if (accessTokenInMemory) {
     headers.set('Authorization', `Bearer ${accessTokenInMemory}`);
   }
-  const res = await fetch(url, { headers, credentials: 'include' });
+  let res: Response;
+  try {
+    res = await fetch(url, { headers, credentials: 'include' });
+  } catch (err) {
+    throw toFriendlyNetworkError(err);
+  }
   if (!res.ok) {
     throw new Error('تعذر تحميل الملف المحمي.');
   }

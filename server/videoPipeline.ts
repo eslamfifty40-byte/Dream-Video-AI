@@ -231,7 +231,7 @@ export function loadDecryptedUpload(encPath: string): Buffer {
   return decryptBuffer(fs.readFileSync(safePath));
 }
 
-function getResolutionDimensions(
+export function getResolutionDimensions(
   aspectRatio: '9:16' | '16:9' | '1:1',
   resolution: '360p' | '720p' | '1080p',
 ): { w: number; h: number } {
@@ -329,7 +329,7 @@ function buildEnableExpr(ranges: Array<[number, number]>): string {
   return ranges.map(([a, b]) => `between(t,${a},${b})`).join('+');
 }
 
-async function createMouthAndBlinkOverlays(params: {
+export async function createMouthAndBlinkOverlays(params: {
   workDir: string;
   width: number;
   height: number;
@@ -799,7 +799,7 @@ async function hfEchoMimicAnimate(params: {
  * Tries the free HF Spaces in order under one shared ~115s deadline.
  * Returns the downloaded talking-head video plus a provider tag.
  */
-async function animateNarratorWithFreeHfSpaces(params: {
+export async function animateNarratorWithFreeHfSpaces(params: {
   token: string;
   imageBuffer: Buffer;
   audioBuffer: Buffer;
@@ -836,7 +836,7 @@ async function animateNarratorWithFreeHfSpaces(params: {
   return null;
 }
 
-async function renderSingleSceneClip(params: {
+export async function renderSingleSceneClip(params: {
   projectId: string;
   ownerCodeId: string;
   scene: GeneratedScene;

@@ -26,7 +26,7 @@
  * models Google itself named in its 404 messages.
  */
 import crypto from 'node:crypto';
-import { logProviderError } from './providerErrors.ts';
+import { describeProviderError, logProviderError } from './providerErrors.ts';
 
 const LIST_MODELS_URL =
   'https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000';
@@ -171,6 +171,91 @@ function supportsGenerateContent(m: DiscoveredModel): boolean {
   return m.methods.length === 0 || m.methods.includes('generateContent');
 }
 
+/**
+ * Chain hygiene (v1.2.0) — learned from the 2026-12-03 live log: the
+ * chain walk spent minutes re-trying models that had JUST answered
+ * 429 RESOURCE_EXHAUSTED (free-tier quota dead, 60s Retry-After) or a
+ * terminal 503, and it wandered into preview/omni/experimental models
+ * whose quotas die first. So the chains built below are post-processed:
+ *
+ *  - COOLDOWN: a model whose attempt sequence ended in 429-quota or a
+ *    terminal 503 is skipped for ~30 minutes (in-memory, per process).
+ *    Callers report outcomes via noteGeminiModelFailure/Success.
+ *  - STICKY SUCCESS: the most recently successful model goes first —
+ *    it is the one proven to answer for this key right now.
+ *  - TAINTED NAMES: preview / omni / experimental / "-latest" alias
+ *    models are excluded from the discovered extras (they are the
+ *    first to lose free-tier quota) unless nothing else remains.
+ * If hygiene would empty the chain entirely (everything cooled), the
+ * full chain is kept as a last resort — trying beats refusing.
+ */
+const MODEL_COOLDOWN_MS = 30 * 60 * 1000;
+const modelCooldownUntil = new Map<string, number>();
+let lastSuccessfulTextModel: string | null = null;
+let lastSuccessfulTtsModel: string | null = null;
+
+/** Report a model's terminal failure; 429-quota and 503 cool it down. */
+export function noteGeminiModelFailure(model: string, err: unknown): void {
+  const info = describeProviderError(err);
+  if (
+    info.status === 429 ||
+    info.code === 'RESOURCE_EXHAUSTED' ||
+    info.status === 503 ||
+    info.code === 'UNAVAILABLE'
+  ) {
+    modelCooldownUntil.set(model, Date.now() + MODEL_COOLDOWN_MS);
+    console.log(
+      `[gemini] chain hygiene: model ${model} cooled down for 30 min (${info.code}${info.status ? ` HTTP ${info.status}` : ''})`,
+    );
+  }
+}
+
+/** Report a model's success; it becomes the sticky first choice. */
+export function noteGeminiModelSuccess(
+  model: string,
+  kind: 'text' | 'tts',
+): void {
+  modelCooldownUntil.delete(model);
+  if (kind === 'text') lastSuccessfulTextModel = model;
+  else lastSuccessfulTtsModel = model;
+}
+
+/** Preview/omni/experimental/alias names — first to lose free quota. */
+export function isTaintedModelName(name: string): boolean {
+  const n = name.toLowerCase();
+  return (
+    n.includes('preview') ||
+    n.includes('omni') ||
+    n.includes('experimental') ||
+    n.includes('-exp') ||
+    n.includes('latest')
+  );
+}
+
+function applyChainHygiene(chain: string[], kind: 'text' | 'tts'): string[] {
+  if (chain.length <= 1) return chain;
+  const sticky = kind === 'text' ? lastSuccessfulTextModel : lastSuccessfulTtsModel;
+  let ordered = chain;
+  if (sticky && chain.includes(sticky)) {
+    ordered = [sticky, ...chain.filter((m) => m !== sticky)];
+  }
+  const now = Date.now();
+  const active = ordered.filter((m) => (modelCooldownUntil.get(m) ?? 0) <= now);
+  if (active.length === 0) {
+    console.log(
+      '[gemini] chain hygiene: every model is in cooldown — keeping the full chain as a last resort',
+    );
+    return ordered;
+  }
+  const skipped = ordered.filter((m) => (modelCooldownUntil.get(m) ?? 0) > now);
+  if (skipped.length > 0) {
+    console.log(
+      `[gemini] chain hygiene: skipping cooled-down model(s): ${skipped.join(', ')}`,
+    );
+  }
+  return active;
+}
+
 /** Flash-class TEXT models only — no TTS/image/live/audio specialists. */
 function isFlashTextModel(name: string): boolean {
   const n = name.toLowerCase();
@@ -199,7 +284,9 @@ function isFlashTextModel(name: string): boolean {
  */
 export async function getTextModelChain(): Promise<string[]> {
   const models = await getAvailableModels();
-  if (!models) return [...GEMINI_TEXT_MODEL_STATIC_FALLBACK];
+  if (!models) {
+    return applyChainHygiene([...GEMINI_TEXT_MODEL_STATIC_FALLBACK], 'text');
+  }
 
   const available = models
     .filter(supportsGenerateContent)
@@ -212,11 +299,20 @@ export async function getTextModelChain(): Promise<string[]> {
     .filter((n) => isFlashTextModel(n) && !chain.includes(n))
     .sort()
     .reverse();
-  chain.push(...extras);
+  // v1.2.0: preview/omni/experimental/"-latest" extras are excluded —
+  // their free-tier quotas died first in the live log. They are only
+  // used when literally nothing else remains for this key.
+  chain.push(...extras.filter((n) => !isTaintedModelName(n)));
+  if (chain.length === 0) {
+    chain.push(...extras.filter(isTaintedModelName));
+  }
 
-  if (chain.length === 0) return [...GEMINI_TEXT_MODEL_STATIC_FALLBACK];
-  console.log(`[gemini] text model chain: ${chain.join(' → ')}`);
-  return chain;
+  if (chain.length === 0) {
+    return applyChainHygiene([...GEMINI_TEXT_MODEL_STATIC_FALLBACK], 'text');
+  }
+  const finalChain = applyChainHygiene(chain, 'text');
+  console.log(`[gemini] text model chain: ${finalChain.join(' → ')}`);
+  return finalChain;
 }
 
 /**
@@ -227,7 +323,9 @@ export async function getTextModelChain(): Promise<string[]> {
  */
 export async function getTtsModelChain(): Promise<string[]> {
   const models = await getAvailableModels();
-  if (!models) return [...GEMINI_TTS_MODEL_STATIC_FALLBACK];
+  if (!models) {
+    return applyChainHygiene([...GEMINI_TTS_MODEL_STATIC_FALLBACK], 'tts');
+  }
 
   const available = models
     .filter(supportsGenerateContent)
@@ -241,9 +339,16 @@ export async function getTtsModelChain(): Promise<string[]> {
     .filter((n) => !chain.includes(n))
     .sort()
     .reverse();
-  chain.push(...extras);
+  // Same v1.2.0 taint rule as the text chain.
+  chain.push(...extras.filter((n) => !isTaintedModelName(n)));
+  if (chain.length === 0) {
+    chain.push(...extras.filter(isTaintedModelName));
+  }
 
-  if (chain.length === 0) return [...GEMINI_TTS_MODEL_STATIC_FALLBACK];
-  console.log(`[gemini] tts model chain: ${chain.join(' → ')}`);
-  return chain;
+  if (chain.length === 0) {
+    return applyChainHygiene([...GEMINI_TTS_MODEL_STATIC_FALLBACK], 'tts');
+  }
+  const finalChain = applyChainHygiene(chain, 'tts');
+  console.log(`[gemini] tts model chain: ${finalChain.join(' → ')}`);
+  return finalChain;
 }
