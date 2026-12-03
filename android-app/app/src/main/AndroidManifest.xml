@@ -7,6 +7,9 @@
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Self-update: the wrapper downloads a newer APK into its private
+         cache and hands it to the system package installer. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-permission
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"
         android:maxSdkVersion="28" />
@@ -29,5 +32,14 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- Serves the downloaded update APK (private cache only) to the
+             system installer. Not exported; access is via the per-URI
+             read grant attached to the install intent. -->
+        <provider
+            android:name=".UpdateProvider"
+            android:authorities="com.dreamvideoai.app.updates"
+            android:exported="false"
+            android:grantUriPermissions="true" />
     </application>
 </manifest>
