@@ -35,6 +35,11 @@ function keysFilePath(): string {
   return path.resolve(process.cwd(), 'data', 'service-keys.json');
 }
 
+/** The resolved vault file path (diagnostics only — never key material). */
+export function serviceKeysFilePath(): string {
+  return keysFilePath();
+}
+
 /** Map of allowlisted name -> ENCRYPTED value (base64), as stored on disk. */
 type StoredKeys = Partial<Record<ServiceKeyName, string>>;
 

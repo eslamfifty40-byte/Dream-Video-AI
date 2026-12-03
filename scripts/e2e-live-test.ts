@@ -2,9 +2,26 @@
  * LIVE end-to-end self-test for Dream Video AI (v1.2.0).
  *
  * Run it INSIDE the codespace (where the owner's real saved keys and
- * project data live), from the project root:
+ * project data live), from the project root, WITH THE SAME ENVIRONMENT
+ * AS THE RUNNING SERVER PROCESS:
  *
+ *     cd /workspaces/Dream-Video-AI
+ *     set -a; . ./.env; set +a
  *     bun run scripts/e2e-live-test.ts
+ *
+ * Why the environment matters: the vault entries were encrypted by the
+ * server process with the passphrase IT runs with — ENCRYPTION_KEY,
+ * else JWT_SECRET, else a hostname:CWD fallback (server/crypto.ts). A
+ * bare `bun run` in a fresh terminal does NOT inherit the server
+ * process's env, so every entry then fails decryption inside
+ * initServiceKeys() (which skips undecryptable entries silently) and
+ * the whole run tests an EMPTY store while the presence check still
+ * says "present". CWD matters too: dotenv, the vault path and the
+ * crypto fallback all resolve from it — always run from the project
+ * root, with the project env loaded exactly as above. If the server
+ * was launched with an ENCRYPTION_KEY beyond what .env carries, export
+ * that same value in this shell first. Stage 0 detects the mismatch
+ * and exits with a BOOTSTRAP diagnostic instead of running the stages.
  *
  * It uses the server's OWN modules and encrypted key vault
  * (initServiceKeys — the same loader server.ts uses at startup), so no
@@ -41,7 +58,13 @@ import {
   type GeneratedScene,
 } from '../server/aiEngine.ts';
 import { db, RENDERS_DIR } from '../server/db.ts';
-import { initServiceKeys, serviceKeyStatus } from '../server/serviceKeys.ts';
+import {
+  initServiceKeys,
+  SERVICE_KEY_NAMES,
+  serviceKeyStatus,
+  serviceKeysFilePath,
+  type ServiceKeyName,
+} from '../server/serviceKeys.ts';
 import {
   animateNarratorWithFreeHfSpaces,
   createMouthAndBlinkOverlays,
@@ -164,7 +187,9 @@ const DEFAULT_FACE_LOCK: FaceLockProfile = {
 };
 
 async function main(): Promise<void> {
-  // Load the owner's saved keys exactly like the server does at boot.
+  // Load the owner's saved keys exactly like the server does at boot:
+  // `import 'dotenv/config'` above is server.ts's first line, and this
+  // initServiceKeys() call is its startup step — same modules, same order.
   initServiceKeys();
   const keys = serviceKeyStatus();
   console.log(
@@ -172,6 +197,53 @@ async function main(): Promise<void> {
       .map(([k, v]) => `${k}=${v ? 'yes' : 'no'}`)
       .join(', ')}`,
   );
+
+  // ---------- STAGE 0: runtime key check (the pipeline's own view) ----------
+  // serviceKeyStatus() only proves an ENCRYPTED BLOB exists on disk — it
+  // is true even when decryption failed. The pipeline never reads the
+  // vault file: its getters read process.env at call time
+  // (server/aiEngine.ts createGeminiClient + the TTS chain,
+  // server/videoPipeline.ts animator chain, and stage 4 below). So check
+  // THAT view. A store-present / runtime-empty key means initServiceKeys()
+  // could not decrypt the entry in THIS process — this shell's
+  // ENCRYPTION_KEY / JWT_SECRET (or CWD, feeding the hostname:cwd
+  // fallback secret in server/crypto.ts) differs from the server
+  // process's that encrypted the vault. Fail loudly instead of running
+  // five stages against an empty store.
+  const runtimeKeys = {} as Record<ServiceKeyName, boolean>;
+  for (const name of SERVICE_KEY_NAMES) {
+    runtimeKeys[name] = Boolean(process.env[name]?.trim());
+  }
+  console.log(
+    `[e2e] RUNTIME KEYS: ${SERVICE_KEY_NAMES.map(
+      (name) => `${name}=${runtimeKeys[name] ? 'ok' : 'missing'}`,
+    ).join(' ')}`,
+  );
+  const mismatched = SERVICE_KEY_NAMES.filter(
+    (name) => keys[name] && !runtimeKeys[name],
+  );
+  if (mismatched.length > 0) {
+    const storePath = serviceKeysFilePath();
+    for (const name of mismatched) {
+      console.log(
+        `[e2e] KEY LOAD MISMATCH: ${name} is present in the vault (${storePath}) but the pipeline runtime getter (process.env) sees it EMPTY — the entry did not decrypt in this process`,
+      );
+    }
+    console.log(
+      `[e2e] bootstrap env: ENCRYPTION_KEY=${process.env.ENCRYPTION_KEY?.trim() ? 'set' : 'UNSET'}, JWT_SECRET=${process.env.JWT_SECRET?.trim() ? 'set' : 'UNSET'}, cwd=${process.cwd()}, .env at cwd=${fs.existsSync(path.join(process.cwd(), '.env')) ? 'found' : 'missing'}, keys file=${storePath}`,
+    );
+    if (mismatched.includes('GEMINI_API_KEY') || mismatched.includes('HF_TOKEN')) {
+      const passphraseSet = Boolean(
+        process.env.ENCRYPTION_KEY?.trim() || process.env.JWT_SECRET?.trim(),
+      );
+      console.error(
+        passphraseSet
+          ? '[e2e] BOOTSTRAP: ENCRYPTION_KEY/JWT_SECRET is set in this shell but does NOT match the passphrase the running server encrypted the vault with — re-run with the server process\u2019s environment (see the header of this script) instead of a bare `bun run`'
+          : '[e2e] BOOTSTRAP: ENCRYPTION_KEY env missing in this shell (JWT_SECRET too) — the vault was encrypted by the server process with its own env; run via the documented command in the header of this script instead of a bare `bun run`',
+      );
+      process.exit(1);
+    }
+  }
 
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
   const workDir = path.join(RENDERS_DIR, 'e2e-live-test', stamp);
