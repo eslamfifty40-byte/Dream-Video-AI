@@ -899,8 +899,29 @@ async function hfWav2LipAnimate(params: {
     console.log(`[animator] wav2lip stream reconnect ${reconnects}`);
     await new Promise((resolve) => setTimeout(resolve, 3000));
   }
-  const out = data?.[0] as { path?: string; url?: string } | undefined;
-  if (!out) return null;
+  const raw = data?.[0] as
+    | {
+        video?: { path?: string; url?: string };
+        path?: string;
+        url?: string;
+      }
+    | undefined;
+  // The completed payload WRAPS the file: data[0] is an object
+  // {video: FileData, ...} — the FileData lives at data[0].video, NOT
+  // directly at data[0] (raw SSE dump captured live 2026-12-03:
+  // {"msg":"process_completed","output":{"data":[{"video":{...}}]}}).
+  // Unwrap .video first (the akin23 handler already does this); reading
+  // .url/.path off data[0] itself finds nothing and silently failed.
+  const out = raw?.video ?? raw;
+  if (!out?.url && !out?.path) {
+    logProviderError(
+      'hf wav2lip result',
+      new Error(
+        `no url/path in completed payload: ${(JSON.stringify(raw) ?? 'undefined').slice(0, 300)}`,
+      ),
+    );
+    return null;
+  }
   // Download routes, tried in order: the payload .url is PROVEN live
   // (200, real video bytes); the two file routes are fallbacks.
   const cleanPath = out.path?.replace(/^\//, '');
