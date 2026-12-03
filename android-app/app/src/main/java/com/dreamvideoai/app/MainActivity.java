@@ -2,7 +2,6 @@ package com.dreamvideoai.app;
 
 import android.Manifest;
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.app.DownloadManager;
 import android.content.Context;
 import android.content.Intent;
@@ -14,14 +13,13 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
-import android.os.Handler;
-import android.os.Looper;
 import android.provider.Settings;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.webkit.CookieManager;
 import android.webkit.DownloadListener;
+import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
 import android.webkit.URLUtil;
 import android.webkit.ValueCallback;
@@ -54,15 +52,20 @@ import java.util.concurrent.Executors;
  * Content updates arrive through the web app's own in-app updater, exactly
  * like the owner's other programs.
  *
- * Wrapper (APK) updates, v1.1.4: the shell itself also checks the same
- * version.json on the owner's GitHub (field "apk") at launch and every
- * ~30 minutes while open. When a newer wrapper versionCode exists it
- * shows the same style of update dialog; «حدّث الآن» downloads the new
- * APK with a byte-counted progress bar into the app's PRIVATE cache
- * (never the phone's Downloads folder), then fires the system package
- * installer so the owner sees the real «تثبيت التحديث» screen. If the
- * "install unknown apps" permission is missing, he is routed to grant
- * it (in Arabic) and the install resumes when he comes back.
+ * ONE update screen (v1.1.8): the owner complained that updates arrived
+ * through TWO screens — the web dialog and (v1.1.4) this shell's own
+ * native APK-update dialog. The shell no longer checks for updates and
+ * shows NO update UI of its own, ever. The web app's UpdateChecker
+ * dialog is the single update surface for everything: it reads the
+ * "apk" block of version.json itself, compares it against the wrapper
+ * version it gets from the DvaBridge below, and drives the whole flow.
+ * This shell only provides the machinery the page invokes through that
+ * bridge: the installed wrapper version, a background APK download into
+ * the app's PRIVATE cache (never the phone's Downloads folder) with
+ * progress reported back into the page's own dialog, and the system
+ * package-installer intent. If the "install unknown apps" permission
+ * is missing, the page explains it (in Arabic) and asks the bridge to
+ * open the settings screen; the install resumes when he comes back.
  */
 public class MainActivity extends Activity {
 
@@ -74,12 +77,11 @@ public class MainActivity extends Activity {
     private static final int FILE_CHOOSER_REQUEST = 1001;
     private static final int PERMISSION_REQUEST = 1002;
 
-    // Wrapper self-update: same version file the web updater reads; the
-    // "apk" object in it carries the latest wrapper versionCode + the
-    // direct GitHub Release .apk URL.
-    static final String VERSION_JSON_URL =
-        "https://raw.githubusercontent.com/eslamfifty40-byte/Dream-Video-AI/main/public/version.json";
-    private static final long APK_CHECK_INTERVAL_MS = 30 * 60 * 1000L;
+    // APK updates are driven solely by the web page through DvaBridge;
+    // the only URLs it may ask us to download are this repo's own
+    // GitHub Release assets.
+    private static final String APK_URL_PREFIX =
+        "https://github.com/eslamfifty40-byte/Dream-Video-AI/releases/";
 
     private WebView webView;
     private View loadingOverlay;
@@ -88,9 +90,8 @@ public class MainActivity extends Activity {
 
     private final ExecutorService updateExecutor =
         Executors.newSingleThreadExecutor();
-    private long lastApkCheckMs = 0;
-    private boolean apkDialogShowing = false;
     private boolean awaitingInstallPermission = false;
+    private int lastReportedApkProgress = -1;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -144,6 +145,12 @@ public class MainActivity extends Activity {
         s.setCacheMode(WebSettings.LOAD_DEFAULT);
         CookieManager.getInstance().setAcceptCookie(true);
         CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true);
+
+        // The ONE update screen lives in the web app; this bridge is
+        // the only channel it uses to reach the wrapper (version info +
+        // APK download/install machinery). Registered before any page
+        // load so window.DVAWrapper exists from the first script.
+        webView.addJavascriptInterface(new DvaBridge(), "DVAWrapper");
 
         webView.setWebViewClient(new WebViewClient() {
             @Override
@@ -270,16 +277,75 @@ public class MainActivity extends Activity {
         } else {
             webView.loadUrl(APP_URL);
         }
-
-        // Wrapper update check: give the page a head start, then look for
-        // a newer APK. Re-checked from onResume at most every ~30 min.
-        new Handler(Looper.getMainLooper()).postDelayed(
-            this::maybeCheckForApkUpdate, 4000);
     }
 
     // ------------------------------------------------------------------
-    // Wrapper (APK) self-update — v1.1.4
+    // APK update machinery — driven ONLY by the web page (v1.1.8)
+    //
+    // The single update screen is the web app's UpdateChecker dialog.
+    // This shell never checks for updates and never shows update UI:
+    // the page compares version.json's "apk" block against the wrapper
+    // version it reads from DvaBridge, and when the owner taps
+    // «حدّث الآن» / «تثبيت التحديث الآن» in that dialog, the page calls
+    // the bridge methods below. Download progress and every state
+    // change are reported back into the page (__dvaApk* callbacks) so
+    // the progress bar and all messages live in the SAME dialog.
     // ------------------------------------------------------------------
+
+    /**
+     * JavaScript bridge exposed to the web app as window.DVAWrapper.
+     * Methods run on the WebView's bridge thread — anything touching
+     * the UI or the WebView itself is re-posted to the main thread.
+     */
+    private class DvaBridge {
+
+        @JavascriptInterface
+        public int getVersionCode() {
+            return currentVersionCode();
+        }
+
+        @JavascriptInterface
+        public String getVersionName() {
+            try {
+                PackageInfo info =
+                    getPackageManager().getPackageInfo(getPackageName(), 0);
+                return info.versionName != null ? info.versionName : "";
+            } catch (Exception e) {
+                return "";
+            }
+        }
+
+        @JavascriptInterface
+        public void startApkUpdate(String url) {
+            if (url == null || !url.startsWith(APK_URL_PREFIX)) {
+                callPageError("رابط التحديث غير صالح.");
+                return;
+            }
+            downloadApk(url);
+        }
+
+        @JavascriptInterface
+        public void installDownloadedApk() {
+            runOnUiThread(() -> installDownloadedApkInternal());
+        }
+
+        @JavascriptInterface
+        public void openInstallPermissionSettings() {
+            runOnUiThread(() -> {
+                awaitingInstallPermission = true;
+                try {
+                    Intent s = new Intent(
+                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:" + getPackageName()));
+                    startActivity(s);
+                } catch (Exception e) {
+                    awaitingInstallPermission = false;
+                    callPageError(
+                        "افتح إعدادات الموبايل يدوياً واسمح للتطبيق بتثبيت التطبيقات.");
+                }
+            });
+        }
+    }
 
     private int currentVersionCode() {
         try {
@@ -293,98 +359,29 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void maybeCheckForApkUpdate() {
-        long now = System.currentTimeMillis();
-        if (now - lastApkCheckMs < APK_CHECK_INTERVAL_MS) {
-            return;
-        }
-        lastApkCheckMs = now;
-        updateExecutor.execute(() -> {
-            try {
-                HttpURLConnection conn = (HttpURLConnection) new URL(
-                    VERSION_JSON_URL + "?t=" + System.currentTimeMillis())
-                    .openConnection();
-                conn.setConnectTimeout(15000);
-                conn.setReadTimeout(15000);
-                conn.setRequestProperty("Cache-Control", "no-cache");
-                if (conn.getResponseCode() != HttpURLConnection.HTTP_OK) {
-                    return;
-                }
-                StringBuilder sb = new StringBuilder();
-                try (InputStream in = conn.getInputStream()) {
-                    byte[] buf = new byte[8192];
-                    int n;
-                    while ((n = in.read(buf)) != -1) {
-                        sb.append(new String(buf, 0, n, "UTF-8"));
-                    }
-                }
-                JSONObject apk = new JSONObject(sb.toString())
-                    .optJSONObject("apk");
-                if (apk == null) {
-                    return;
-                }
-                int remoteCode = apk.optInt("versionCode", 0);
-                String url = apk.optString("url", "");
-                if (remoteCode <= currentVersionCode() || url.isEmpty()) {
-                    return;
-                }
-                String versionName = apk.optString("versionName", "");
-                String notes = apk.optString("notes", "");
-                runOnUiThread(() ->
-                    showApkUpdateDialog(versionName, url, notes));
-            } catch (Exception ignored) {
-                // Offline or repo unreachable: stay silent, retry later.
+    /** Invoke a window.__dvaApk* callback in the page, on the UI thread. */
+    private void callPage(String fn, String argJs) {
+        runOnUiThread(() -> {
+            if (webView != null) {
+                webView.evaluateJavascript(
+                    "window." + fn + "&&window." + fn + "(" + argJs + ")",
+                    null);
             }
         });
     }
 
-    private void showApkUpdateDialog(String versionName, String url,
-                                     String notes) {
-        if (isFinishing() || apkDialogShowing) {
-            return;
-        }
-        apkDialogShowing = true;
-        StringBuilder msg = new StringBuilder();
-        if (!versionName.isEmpty()) {
-            msg.append("الإصدار الجديد: ").append(versionName).append("\n\n");
-        }
-        if (notes != null && !notes.isEmpty()) {
-            msg.append(notes).append("\n\n");
-        }
-        msg.append("هيتم تحميل التحديث جوّه التطبيق، وبعد ما يخلّص هتظهر لك شاشة تثبيت التحديث الرسمية.");
-        AlertDialog dialog = new AlertDialog.Builder(this)
-            .setTitle("يوجد تحديث جديد للتطبيق")
-            .setMessage(msg.toString())
-            .setPositiveButton("حدّث الآن",
-                (d, w) -> downloadApkAndInstall(url))
-            .setNegativeButton("لاحقاً", null)
-            .create();
-        dialog.setOnDismissListener(d -> apkDialogShowing = false);
-        dialog.show();
+    private void callPageError(String message) {
+        callPage("__dvaApkError", JSONObject.quote(message));
     }
 
-    private void downloadApkAndInstall(String url) {
-        // Progress UI: horizontal bar + percentage, byte-counted.
-        float density = getResources().getDisplayMetrics().density;
-        LinearLayout box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.VERTICAL);
-        int pad = (int) (24 * density);
-        box.setPadding(pad, (int) (16 * density), pad, 0);
-        ProgressBar bar = new ProgressBar(this, null,
-            android.R.attr.progressBarStyleHorizontal);
-        bar.setMax(100);
-        TextView pct = new TextView(this);
-        pct.setText("0%");
-        pct.setPadding(0, (int) (8 * density), 0, 0);
-        box.addView(bar);
-        box.addView(pct);
-        AlertDialog progressDialog = new AlertDialog.Builder(this)
-            .setTitle("جاري تحميل التحديث...")
-            .setView(box)
-            .setCancelable(false)
-            .create();
-        progressDialog.show();
-
+    /**
+     * Background download of the update APK into the app's PRIVATE
+     * cache (never the phone's Downloads folder), reporting byte-counted
+     * progress into the page's dialog. On success the page is told the
+     * download is ready and the system install is attempted at once.
+     */
+    private void downloadApk(String url) {
+        lastReportedApkProgress = -1;
         updateExecutor.execute(() -> {
             File target = UpdateProvider.updateFile(this);
             File tmp = new File(target.getParentFile(),
@@ -412,19 +409,14 @@ public class MainActivity extends Activity {
                     while ((n = in.read(buf)) != -1) {
                         out.write(buf, 0, n);
                         done += n;
-                        final long doneNow = done;
-                        runOnUiThread(() -> {
-                            if (total > 0) {
-                                int p = (int) Math.min(100,
-                                    (doneNow * 100) / total);
-                                bar.setIndeterminate(false);
-                                bar.setProgress(p);
-                                pct.setText(p + "%");
-                            } else {
-                                bar.setIndeterminate(true);
-                                pct.setText((doneNow / 1024) + " KB");
+                        if (total > 0) {
+                            int p = (int) Math.min(100, (done * 100) / total);
+                            if (p != lastReportedApkProgress) {
+                                lastReportedApkProgress = p;
+                                callPage("__dvaApkProgress",
+                                    String.valueOf(p));
                             }
-                        });
+                        }
                     }
                     out.flush();
                 }
@@ -441,35 +433,32 @@ public class MainActivity extends Activity {
                     tmp.delete();
                 }
             }
-            final boolean success = ok;
-            runOnUiThread(() -> {
-                progressDialog.dismiss();
-                if (success) {
-                    Toast.makeText(this, "تم تحميل التحديث بنجاح",
-                        Toast.LENGTH_SHORT).show();
-                    installDownloadedApk();
-                } else {
-                    new AlertDialog.Builder(this)
-                        .setTitle("فشل تحميل التحديث")
-                        .setMessage("حصلت مشكلة أثناء تحميل التحديث. اتأكد من اتصال الإنترنت وحاول مرة تانية.")
-                        .setPositiveButton("حسناً", null)
-                        .show();
-                }
-            });
+            if (ok) {
+                callPage("__dvaApkProgress", "100");
+                callPage("__dvaApkDownloaded", "");
+                runOnUiThread(() -> installDownloadedApkInternal());
+            } else {
+                callPageError(
+                    "حصلت مشكلة أثناء تحميل التحديث. اتأكد من اتصال الإنترنت وحاول مرة تانية.");
+            }
         });
     }
 
-    private void installDownloadedApk() {
+    /**
+     * Fire the system package installer for the already-downloaded
+     * update APK. If the "install unknown apps" permission is missing,
+     * the page is told so (__dvaApkNeedsPermission) and IT shows the
+     * explanation and the settings button — no native prompt here.
+     */
+    private void installDownloadedApkInternal() {
         File apk = UpdateProvider.updateFile(this);
         if (!apk.isFile()) {
+            callPageError("ملف التحديث مش موجود — حمّله من جديد.");
             return;
         }
-        // The system refuses the install unless the owner has allowed
-        // this app to install packages — route him to grant it, in
-        // Arabic, and resume the install when he returns (see onResume).
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
                 && !getPackageManager().canRequestPackageInstalls()) {
-            promptInstallPermission();
+            callPage("__dvaApkNeedsPermission", "");
             return;
         }
         try {
@@ -479,50 +468,26 @@ public class MainActivity extends Activity {
             intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
                 | Intent.FLAG_ACTIVITY_NEW_TASK);
             startActivity(intent);
+            callPage("__dvaApkInstallLaunched", "");
         } catch (Exception e) {
-            Toast.makeText(this, "تعذّر فتح شاشة التثبيت",
-                Toast.LENGTH_LONG).show();
+            callPageError("تعذّر فتح شاشة التثبيت. حاول مرة تانية.");
         }
-    }
-
-    private void promptInstallPermission() {
-        new AlertDialog.Builder(this)
-            .setTitle("إذن تثبيت التحديثات")
-            .setMessage("علشان التحديث يتثبّت، لازم تسمح لتطبيق Dream Video AI بتثبيت التطبيقات من إعدادات الموبايل.\n\nاضغط «فتح الإعدادات» وفعّل خيار «السماح من هذا المصدر»، وبعدين ارجع هنا وهتظهر لك شاشة التثبيت على طول.")
-            .setPositiveButton("فتح الإعدادات", (d, w) -> {
-                awaitingInstallPermission = true;
-                try {
-                    Intent s = new Intent(
-                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                        Uri.parse("package:" + getPackageName()));
-                    startActivity(s);
-                } catch (Exception e) {
-                    awaitingInstallPermission = false;
-                    Toast.makeText(this,
-                        "افتح الإعدادات يدوياً واسمح للتطبيق بتثبيت التطبيقات",
-                        Toast.LENGTH_LONG).show();
-                }
-            })
-            .setNegativeButton("لاحقاً", null)
-            .show();
     }
 
     @Override
     protected void onResume() {
         super.onResume();
-        // Back from the unknown-sources settings screen: if the owner
-        // granted the permission and the APK is already downloaded, go
-        // straight to the system install screen.
+        // Back from the unknown-sources settings screen (opened at the
+        // page's request through the bridge): if the owner granted the
+        // permission and the APK is already downloaded, go straight to
+        // the system install screen.
         if (awaitingInstallPermission) {
             awaitingInstallPermission = false;
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O
                     || getPackageManager().canRequestPackageInstalls()) {
-                installDownloadedApk();
+                installDownloadedApkInternal();
             }
         }
-        // Periodic wrapper update check while the app stays open
-        // (internally throttled to ~30 minutes).
-        maybeCheckForApkUpdate();
     }
 
     @Override

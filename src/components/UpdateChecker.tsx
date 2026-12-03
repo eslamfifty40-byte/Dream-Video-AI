@@ -1,15 +1,82 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { APP_VERSION, VERSION_CHECK_URL } from '../version';
 
+interface RemoteApk {
+  versionCode: number;
+  versionName?: string;
+  url: string;
+  notes?: string;
+}
+
 interface RemoteVersion {
   version: string;
   notes?: string;
   mandatory?: boolean;
+  apk?: RemoteApk;
 }
 
-type UpdatePhase = 'idle' | 'downloading' | 'ready' | 'installing';
+/**
+ * Bridge exposed by the Android wrapper (MainActivity.DvaBridge).
+ * Absent in a plain browser — the APK half of the updater then simply
+ * never activates and the web flow works exactly as before.
+ */
+interface DvaWrapperBridge {
+  getVersionCode: () => number;
+  getVersionName: () => string;
+  startApkUpdate: (url: string) => void;
+  installDownloadedApk: () => void;
+  openInstallPermissionSettings: () => void;
+}
+
+declare global {
+  interface Window {
+    DVAWrapper?: DvaWrapperBridge;
+    __dvaApkProgress?: (pct: number) => void;
+    __dvaApkDownloaded?: () => void;
+    __dvaApkInstallLaunched?: () => void;
+    __dvaApkNeedsPermission?: () => void;
+    __dvaApkError?: (message: string) => void;
+  }
+}
+
+type UpdateKind = 'web' | 'apk';
+type UpdatePhase =
+  | 'idle'
+  | 'downloading'
+  | 'ready'
+  | 'installing'
+  | 'permission'
+  | 'error';
 
 const DOWNLOADED_KEY = 'dva_update_downloaded';
+const PENDING_APK_KEY = 'dva_update_pending_apk';
+
+interface PendingApk {
+  versionCode: number;
+  versionName?: string;
+  url: string;
+  notes?: string;
+}
+
+function wrapperBridge(): DvaWrapperBridge | null {
+  try {
+    return window.DVAWrapper ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function readPendingApk(): PendingApk | null {
+  try {
+    const raw = localStorage.getItem(PENDING_APK_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as PendingApk;
+    if (typeof parsed?.versionCode !== 'number' || !parsed?.url) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
 
 function isNewer(remote: string, local: string): boolean {
   const r = remote.split('.').map((n) => parseInt(n, 10) || 0);
@@ -22,30 +89,47 @@ function isNewer(remote: string, local: string): boolean {
 }
 
 /**
- * In-app update system (same pattern as the owner's other programs):
- * the app checks the version file on the owner's GitHub repo, and when
- * a newer version exists it shows an update dialog INSIDE the app.
+ * THE single update surface of the whole app (v1.1.8).
  *
- * v1.1.4 — the owner demands a VISIBLE INSTALL STEP (like his Android
- * apps: progress-bar download to 100%, then an install prompt). So the
- * flow is now two explicit steps:
- *   1. «حدّث الآن» downloads the new build with a real byte-counted
- *      progress bar, and then STOPS — nothing is applied silently.
- *   2. A ready state appears: «تم تحميل التحديث بنجاح» with a prominent
- *      «تثبيت التحديث الآن» button. Only when the user taps it does the
- *      app clear the stale asset caches/service workers and reload into
- *      the new version.
- * If the user closes the dialog after downloading, the pending update
- * is remembered (localStorage flag + a floating pill) and offered again
- * — never lost, never forced. Nothing is downloaded to the phone's
- * folders; the update lives entirely inside the app.
+ * The owner complained that updates arrived through TWO different
+ * screens — this web dialog for content updates and the Android
+ * wrapper's own native dialog for APK updates. From v1.1.8 there is
+ * exactly ONE update screen: this dialog. The wrapper no longer checks
+ * or prompts for anything by itself; it only exposes a bridge
+ * (window.DVAWrapper) with the installed wrapper version and the
+ * download/install machinery, and THIS dialog drives everything:
+ *
+ *   - Web update only  → the v1.1.4 flow: «حدّث الآن» downloads the new
+ *     build with a byte-counted progress bar, STOPS at a ready state,
+ *     and only the explicit «تثبيت التحديث الآن» tap clears the stale
+ *     caches/workers and reloads into the new version.
+ *   - APK update only  → the same dialog shows the APK notes; «حدّث الآن»
+ *     calls DVAWrapper.startApkUpdate(url); the native side downloads
+ *     into the app's private cache and streams progress back into THIS
+ *     dialog's bar (__dvaApkProgress), then fires the system install
+ *     screen. If the "install unknown apps" permission is missing, the
+ *     explanation and the settings button also live in THIS dialog.
+ *   - Both available   → the APK update wins in the same dialog (the
+ *     new wrapper serves the new web build after it installs anyway).
+ *   - Neither          → no dialog, ever.
+ *
+ * Pending updates are never lost: a downloaded web update reopens at
+ * the ready step (localStorage flag + floating pill), and a downloaded
+ * APK whose install was postponed reopens at its ready step too.
+ * Nothing is downloaded to the phone's folders.
  */
 export function UpdateChecker() {
   const [remote, setRemote] = useState<RemoteVersion | null>(null);
+  const [kind, setKind] = useState<UpdateKind>('web');
   const [phase, setPhase] = useState<UpdatePhase>('idle');
   const [progress, setProgress] = useState(0);
   const [dismissed, setDismissed] = useState(false);
+  const [errorMsg, setErrorMsg] = useState('');
+  const [wrapperName, setWrapperName] = useState('');
   const checkingRef = useRef(false);
+  // The APK currently being downloaded by the native side, remembered
+  // so the completion callback can persist it as a pending update.
+  const activeApkRef = useRef<PendingApk | null>(null);
 
   const check = useCallback(async () => {
     if (checkingRef.current) return;
@@ -54,40 +138,87 @@ export function UpdateChecker() {
       const res = await fetch(`${VERSION_CHECK_URL}?t=${Date.now()}`, {
         cache: 'no-store',
       });
-      if (res.ok) {
-        const data = (await res.json()) as RemoteVersion;
-        if (data?.version && isNewer(data.version, APP_VERSION)) {
-          // Loop guard: if we already tried to INSTALL this version twice
-          // and are still running the old build (e.g. the deployment lags
-          // behind version.json), stop nagging until a newer one appears —
-          // an update dialog must never lock the app in a reload loop.
-          let attempts = 0;
-          try {
-            const raw = sessionStorage.getItem('dva_update_attempts');
-            if (raw) {
-              const parsed = JSON.parse(raw) as {
-                version: string;
-                count: number;
-              };
-              if (parsed.version === data.version) attempts = parsed.count;
-            }
-          } catch {
-            attempts = 0;
+      if (!res.ok) return;
+      const data = (await res.json()) as RemoteVersion;
+      if (!data?.version) return;
+
+      const bridge = wrapperBridge();
+      let wrapperCode = 0;
+      let wrapperVerName = '';
+      if (bridge) {
+        try {
+          wrapperCode = Number(bridge.getVersionCode()) || 0;
+          wrapperVerName = String(bridge.getVersionName() || '');
+        } catch {
+          wrapperCode = 0;
+        }
+      }
+      setWrapperName(wrapperVerName);
+
+      // A pending APK flag whose version is now installed (or older
+      // than the installed wrapper) is stale — drop it.
+      const pending = readPendingApk();
+      if (pending && wrapperCode >= pending.versionCode) {
+        try {
+          localStorage.removeItem(PENDING_APK_KEY);
+        } catch {
+          // ignore
+        }
+      }
+
+      const apkAvailable = !!(
+        bridge &&
+        data.apk &&
+        data.apk.url &&
+        data.apk.versionCode > wrapperCode
+      );
+      const webAvailable = isNewer(data.version, APP_VERSION);
+
+      if (apkAvailable && data.apk) {
+        // APK takes precedence when both exist.
+        setKind('apk');
+        setRemote(data);
+        // This exact APK was already downloaded in a previous session
+        // and its install postponed: reopen straight at the ready step.
+        const stillPending = readPendingApk();
+        if (stillPending && stillPending.versionCode === data.apk.versionCode) {
+          setProgress(100);
+          setPhase((p) => (p === 'idle' ? 'ready' : p));
+        }
+        return;
+      }
+
+      if (webAvailable) {
+        // Loop guard: if we already tried to INSTALL this version twice
+        // and are still running the old build (e.g. the deployment lags
+        // behind version.json), stop nagging until a newer one appears —
+        // an update dialog must never lock the app in a reload loop.
+        let attempts = 0;
+        try {
+          const raw = sessionStorage.getItem('dva_update_attempts');
+          if (raw) {
+            const parsed = JSON.parse(raw) as {
+              version: string;
+              count: number;
+            };
+            if (parsed.version === data.version) attempts = parsed.count;
           }
-          if (attempts < 2) {
-            setRemote(data);
-            // If this exact version was already downloaded in a previous
-            // session and the user postponed the install, reopen straight
-            // at the ready step — the pending update is not lost.
-            try {
-              if (localStorage.getItem(DOWNLOADED_KEY) === data.version) {
-                setProgress(100);
-                setPhase((p) => (p === 'idle' ? 'ready' : p));
-              }
-            } catch {
-              // storage unavailable: the update is simply offered fresh
-            }
+        } catch {
+          attempts = 0;
+        }
+        if (attempts >= 2) return;
+        setKind('web');
+        setRemote(data);
+        // If this exact version was already downloaded in a previous
+        // session and the user postponed the install, reopen straight
+        // at the ready step — the pending update is not lost.
+        try {
+          if (localStorage.getItem(DOWNLOADED_KEY) === data.version) {
+            setProgress(100);
+            setPhase((p) => (p === 'idle' ? 'ready' : p));
           }
+        } catch {
+          // storage unavailable: the update is simply offered fresh
         }
       }
     } catch {
@@ -103,9 +234,79 @@ export function UpdateChecker() {
     return () => clearInterval(id);
   }, [check]);
 
-  // STEP 1 — download the new build with real progress. Ends in the
-  // 'ready' state; it does NOT clear caches and does NOT reload.
+  // Native → page callbacks for the APK flow. The wrapper reports the
+  // download progress and every state change here so the progress bar
+  // and all messages live in THIS dialog — the wrapper shows no UI of
+  // its own for updates.
+  useEffect(() => {
+    window.__dvaApkProgress = (pct: number) => {
+      if (typeof pct === 'number' && pct >= 0) {
+        setProgress(Math.min(100, Math.round(pct)));
+      }
+      setPhase((p) => (p === 'idle' || p === 'error' ? 'downloading' : p));
+    };
+    window.__dvaApkDownloaded = () => {
+      setProgress(100);
+      // Remember the downloaded APK as a pending update: if the owner
+      // postpones the system install, the dialog reopens at the ready
+      // step next time instead of the update being lost.
+      const active = activeApkRef.current;
+      if (active) {
+        try {
+          localStorage.setItem(PENDING_APK_KEY, JSON.stringify(active));
+        } catch {
+          // storage unavailable: the ready state still shows this session
+        }
+      }
+      setPhase('ready');
+    };
+    window.__dvaApkInstallLaunched = () => {
+      setPhase('installing');
+    };
+    window.__dvaApkNeedsPermission = () => {
+      setPhase('permission');
+    };
+    window.__dvaApkError = (message: string) => {
+      setErrorMsg(
+        message || 'حصلت مشكلة أثناء تحميل التحديث. حاول مرة تانية.',
+      );
+      setPhase('error');
+    };
+    return () => {
+      delete window.__dvaApkProgress;
+      delete window.__dvaApkDownloaded;
+      delete window.__dvaApkInstallLaunched;
+      delete window.__dvaApkNeedsPermission;
+      delete window.__dvaApkError;
+    };
+  }, []);
+
+  // STEP 1 — download. Web: stream the new build's files with real
+  // byte-counted progress, then STOP at 'ready'. APK: hand the URL to
+  // the wrapper bridge; the native side downloads and reports back
+  // through the callbacks above.
   const downloadUpdate = async () => {
+    if (kind === 'apk') {
+      const bridge = wrapperBridge();
+      if (!bridge || !remote?.apk) return;
+      activeApkRef.current = {
+        versionCode: remote.apk.versionCode,
+        versionName: remote.apk.versionName,
+        url: remote.apk.url,
+        notes: remote.apk.notes,
+      };
+      setErrorMsg('');
+      setProgress(0);
+      setPhase('downloading');
+      try {
+        bridge.startApkUpdate(remote.apk.url);
+      } catch {
+        setErrorMsg('تعذّر بدء تحميل التحديث. حاول مرة تانية.');
+        setPhase('error');
+      }
+      return;
+    }
+
     setPhase('downloading');
     setProgress(0);
     try {
@@ -194,9 +395,25 @@ export function UpdateChecker() {
     }
   };
 
-  // STEP 2 — the explicit install: only now are the old build's caches
-  // and workers dropped, then the app reloads into the new version.
+  // STEP 2 — the explicit install. Web: only now are the old build's
+  // caches and workers dropped, then the app reloads into the new
+  // version. APK: ask the wrapper to fire the system installer for the
+  // already-downloaded file; its callbacks move the dialog to the
+  // installing / permission / error states.
   const installUpdate = async () => {
+    if (kind === 'apk') {
+      const bridge = wrapperBridge();
+      if (!bridge) return;
+      setPhase('installing');
+      try {
+        bridge.installDownloadedApk();
+      } catch {
+        setErrorMsg('تعذّر فتح شاشة التثبيت. حاول مرة تانية.');
+        setPhase('error');
+      }
+      return;
+    }
+
     setPhase('installing');
     try {
       const raw = sessionStorage.getItem('dva_update_attempts');
@@ -237,13 +454,30 @@ export function UpdateChecker() {
     }
   };
 
+  const openPermissionSettings = () => {
+    const bridge = wrapperBridge();
+    if (!bridge) return;
+    try {
+      bridge.openInstallPermissionSettings();
+    } catch {
+      setErrorMsg('افتح إعدادات الموبايل واسمح للتطبيق بتثبيت التطبيقات.');
+      setPhase('error');
+    }
+  };
+
   if (!remote) return null;
+
+  const mandatory = !!remote.mandatory;
+  const shownVersion =
+    kind === 'apk' ? remote.apk?.versionName || remote.version : remote.version;
+  const currentVersion = kind === 'apk' ? wrapperName || '—' : APP_VERSION;
+  const shownNotes = kind === 'apk' ? remote.apk?.notes : remote.notes;
 
   // Dialog closed with a downloaded update pending: keep a small
   // floating reminder so the install step is one tap away, and the
   // dialog reopens in the ready state. (Mandatory updates keep the
   // dialog itself on screen instead.)
-  if (dismissed && !remote.mandatory) {
+  if (dismissed && !mandatory) {
     if (phase !== 'ready') return null;
     return (
       <button
@@ -259,18 +493,22 @@ export function UpdateChecker() {
   return (
     <div className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm" dir="rtl">
       <div className="w-full max-w-sm rounded-3xl border border-purple-500/40 bg-[#150b26] p-6 text-center shadow-2xl shadow-purple-900/50">
-        <div className="mb-2 text-4xl">{phase === 'ready' ? '✅' : '🚀'}</div>
+        <div className="mb-2 text-4xl">
+          {phase === 'ready' ? '✅' : phase === 'error' ? '⚠️' : '🚀'}
+        </div>
         <h2 className="mb-1 text-lg font-bold text-white">
           {phase === 'ready'
             ? 'تم تحميل التحديث بنجاح'
-            : 'يوجد تحديث جديد للبرنامج'}
+            : phase === 'error'
+              ? 'تعذّر إكمال التحديث'
+              : 'يوجد تحديث جديد للبرنامج'}
         </h2>
         <p className="mb-1 text-sm text-purple-300">
-          الإصدار {remote.version} (إصدارك الحالي {APP_VERSION})
+          الإصدار {shownVersion} (إصدارك الحالي {currentVersion})
         </p>
-        {remote.notes && phase !== 'ready' && (
+        {shownNotes && phase === 'idle' && (
           <p className="mb-4 text-sm leading-relaxed text-slate-300">
-            {remote.notes}
+            {shownNotes}
           </p>
         )}
 
@@ -289,8 +527,9 @@ export function UpdateChecker() {
         ) : phase === 'ready' ? (
           <div className="mt-4">
             <p className="mb-4 text-sm leading-relaxed text-slate-300">
-              التحديث جاهز. اضغط «تثبيت التحديث الآن» وسيُعاد تشغيل البرنامج
-              على الإصدار الجديد.
+              {kind === 'apk'
+                ? 'التحديث جاهز. اضغط «تثبيت التحديث الآن» وستظهر لك شاشة تثبيت التحديث الرسمية.'
+                : 'التحديث جاهز. اضغط «تثبيت التحديث الآن» وسيُعاد تشغيل البرنامج على الإصدار الجديد.'}
             </p>
             <div className="flex gap-3">
               <button
@@ -299,7 +538,7 @@ export function UpdateChecker() {
               >
                 تثبيت التحديث الآن
               </button>
-              {!remote.mandatory && (
+              {!mandatory && (
                 <button
                   onClick={() => setDismissed(true)}
                   className="rounded-xl border border-white/15 px-4 py-3 font-semibold text-slate-300 transition hover:bg-white/5"
@@ -315,8 +554,65 @@ export function UpdateChecker() {
               <div className="h-full w-full rounded-full bg-gradient-to-l from-amber-400 via-fuchsia-500 to-purple-600" />
             </div>
             <p className="mt-2 text-sm font-semibold text-amber-300">
-              جاري تثبيت التحديث...
+              {kind === 'apk'
+                ? 'أكمل التثبيت من شاشة تثبيت النظام التي ظهرت لك.'
+                : 'جاري تثبيت التحديث...'}
             </p>
+            {kind === 'apk' && (
+              <button
+                onClick={() => setDismissed(true)}
+                className="mt-4 rounded-xl border border-white/15 px-4 py-2.5 font-semibold text-slate-300 transition hover:bg-white/5"
+              >
+                إغلاق
+              </button>
+            )}
+          </div>
+        ) : phase === 'permission' ? (
+          <div className="mt-4">
+            <p className="mb-4 text-sm leading-relaxed text-slate-300">
+              علشان التحديث يتثبّت، لازم تسمح لتطبيق Dream Video AI
+              بتثبيت التطبيقات من إعدادات الموبايل. اضغط «فتح الإعدادات»
+              وفعّل خيار «السماح من هذا المصدر»، وبعدين ارجع هنا وهتظهر
+              لك شاشة التثبيت على طول.
+            </p>
+            <div className="flex gap-3">
+              <button
+                onClick={openPermissionSettings}
+                className="flex-1 rounded-xl bg-gradient-to-l from-amber-500 to-purple-600 px-4 py-3 font-bold text-white transition hover:opacity-90"
+              >
+                فتح الإعدادات
+              </button>
+              {!mandatory && (
+                <button
+                  onClick={() => setDismissed(true)}
+                  className="rounded-xl border border-white/15 px-4 py-3 font-semibold text-slate-300 transition hover:bg-white/5"
+                >
+                  لاحقاً
+                </button>
+              )}
+            </div>
+          </div>
+        ) : phase === 'error' ? (
+          <div className="mt-4">
+            <p className="mb-4 text-sm leading-relaxed text-slate-300">
+              {errorMsg}
+            </p>
+            <div className="flex gap-3">
+              <button
+                onClick={() => void downloadUpdate()}
+                className="flex-1 rounded-xl bg-gradient-to-l from-amber-500 to-purple-600 px-4 py-3 font-bold text-white transition hover:opacity-90"
+              >
+                حاول تاني
+              </button>
+              {!mandatory && (
+                <button
+                  onClick={() => setDismissed(true)}
+                  className="rounded-xl border border-white/15 px-4 py-3 font-semibold text-slate-300 transition hover:bg-white/5"
+                >
+                  لاحقاً
+                </button>
+              )}
+            </div>
           </div>
         ) : (
           <div className="mt-4 flex gap-3">
@@ -326,7 +622,7 @@ export function UpdateChecker() {
             >
               حدّث الآن
             </button>
-            {!remote.mandatory && (
+            {!mandatory && (
               <button
                 onClick={() => setDismissed(true)}
                 className="rounded-xl border border-white/15 px-4 py-3 font-semibold text-slate-300 transition hover:bg-white/5"
