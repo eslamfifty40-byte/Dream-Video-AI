@@ -133,15 +133,15 @@ export const VoiceStudioModal: React.FC<VoiceStudioModalProps> = ({
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm">
-      <div className="w-full max-w-lg rounded-2xl border border-purple-500/30 bg-[#100E18] p-6 shadow-2xl">
-        <div className="flex items-center justify-between border-b border-white/10 pb-4">
-          <h2 className="font-display text-lg font-bold text-white">
+      <div className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-2xl border border-purple-500/30 bg-[#100E18] p-6 shadow-2xl">
+        <div className="flex items-center justify-between gap-3 border-b border-white/10 pb-4">
+          <h2 className="min-w-0 font-display text-lg font-bold text-white">
             إضافة صوت جديد (استنساخ صوتي مشفّر)
           </h2>
           <button
             type="button"
             onClick={onClose}
-            className="flex min-h-[40px] min-w-[40px] items-center justify-center rounded-lg text-zinc-400 hover:bg-white/10 hover:text-white"
+            className="flex min-h-[40px] min-w-[40px] shrink-0 items-center justify-center rounded-lg text-zinc-400 hover:bg-white/10 hover:text-white"
             aria-label="إغلاق"
           >
             <X className="h-5 w-5" />
@@ -244,7 +244,7 @@ export const VoiceStudioModal: React.FC<VoiceStudioModalProps> = ({
             يتم استنساخ بصمة الصوت وحفظه مشفّراً لحسابك فقط ولا يظهر لأي مستخدم آخر.
           </p>
 
-          <div className="flex items-center justify-end gap-3 pt-2">
+          <div className="flex flex-wrap items-center justify-end gap-3 pt-2">
             <button
               type="button"
               onClick={onClose}

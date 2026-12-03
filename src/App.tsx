@@ -13,6 +13,7 @@ import { OfflineBanner, PWAInstallButton } from './components/PWAInstallButton';
 import { PublishingHub } from './components/PublishingHub';
 import { UpdateChecker } from './components/UpdateChecker';
 import { apiFetch, setAccessToken, tryRefreshSession } from './lib/api';
+import { fmtDateTime } from './lib/format';
 import type { NotificationItem, ProjectItem, UserProfile } from './types';
 
 const LOGO_SRC = '/assets/aistudio/file_000000007f3c8210ad2824a7f00f9e20_2d6fe531.png';
@@ -114,18 +115,18 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-screen bg-[#07060B] pb-20 text-[#F5F3FF] md:pb-8">
+    <div className="min-h-screen overflow-x-clip bg-[#07060B] pb-20 text-[#F5F3FF] md:pb-8">
       <UpdateChecker />
       {/* Top Bar */}
       <header className="sticky top-0 z-30 border-b border-white/10 bg-[#07060B]/90 backdrop-blur-md">
-        <div className="mx-auto flex max-w-7xl items-center justify-between gap-6 px-4 py-3 sm:px-6">
-          <div className="flex items-center gap-3 whitespace-nowrap shrink-0">
+        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-3 sm:gap-6 sm:px-6">
+          <div className="flex min-w-0 items-center gap-3">
             <img
               src={LOGO_SRC}
               alt="Dream Video AI"
-              className="h-9 w-9 rounded-xl border border-amber-500/40 object-cover"
+              className="h-9 w-9 shrink-0 rounded-xl border border-amber-500/40 object-cover"
             />
-            <span className="font-display text-base font-bold text-white sm:text-lg">
+            <span className="truncate font-display text-base font-bold text-white sm:text-lg">
               Dream Video AI
             </span>
           </div>
@@ -166,7 +167,7 @@ export default function App() {
             </button>
           </nav>
 
-          <div className="flex items-center gap-3 shrink-0">
+          <div className="flex items-center gap-3">
             {user && (
               <span className="hidden font-mono-num text-xs font-semibold text-amber-300 sm:inline whitespace-nowrap">
                 {user.label} · الرصيد {user.remainingCredits}/{user.maxCredits}
@@ -213,8 +214,8 @@ export default function App() {
         {activeTab === 'publish' && <PublishingHub projects={projects} />}
 
         {activeTab === 'notifications' && (
-          <section className="mx-auto max-w-3xl rounded-2xl border border-white/10 bg-[#100E18] p-6">
-            <div className="flex items-center justify-between gap-4 border-b border-white/10 pb-4">
+          <section className="mx-auto max-w-3xl rounded-2xl border border-white/10 bg-[#100E18] p-4 sm:p-6">
+            <div className="flex flex-wrap items-center justify-between gap-4 border-b border-white/10 pb-4">
               <h2 className="font-display text-lg font-bold text-white">
                 مركز الإشعارات والتنبيهات
               </h2>
@@ -245,10 +246,10 @@ export default function App() {
                         : 'border-amber-500/35 bg-amber-500/5'
                     }`}
                   >
-                    <div className="flex items-center justify-between gap-2">
-                      <h3 className="text-sm font-bold text-white">{n.title}</h3>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <h3 className="min-w-0 text-sm font-bold text-white [overflow-wrap:anywhere]">{n.title}</h3>
                       <span className="font-mono-num text-[11px] text-zinc-500">
-                        {new Date(n.created_at).toLocaleString('ar-EG')}
+                        {fmtDateTime(n.created_at)}
                       </span>
                     </div>
                     <p className="mt-1 text-xs leading-relaxed text-zinc-300">

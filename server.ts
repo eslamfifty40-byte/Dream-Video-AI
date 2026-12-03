@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import express from 'express';
+import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -89,6 +90,33 @@ function parseCookieHeader(req: express.Request, name: string): string | null {
   }
   return null;
 }
+
+// ======================= RUNTIME SELF-CHECK =======================
+// ffmpeg is a hard dependency: the video pipeline spawns `ffmpeg` from
+// PATH. Detect it once at startup and surface it in the log and on
+// /api/health, so a missing binary is obvious immediately instead of
+// surfacing later as a failed render ("Executable not found in $PATH").
+function checkFfmpegAvailable(): boolean {
+  try {
+    const res = spawnSync('ffmpeg', ['-version'], { encoding: 'utf8' });
+    return res.status === 0;
+  } catch {
+    return false;
+  }
+}
+const FFMPEG_AVAILABLE = checkFfmpegAvailable();
+if (FFMPEG_AVAILABLE) {
+  console.log('[dva] ffmpeg detected on PATH — video pipeline ready.');
+} else {
+  console.error(
+    '[dva] WARNING: ffmpeg NOT found on PATH — video rendering will fail. ' +
+      'Install it with: sudo apt-get install -y ffmpeg',
+  );
+}
+
+app.get('/api/health', (_req, res) => {
+  res.json({ ok: true, ffmpeg: FFMPEG_AVAILABLE });
+});
 
 // ======================= AUTH & ADMIN BOOTSTRAP =======================
 

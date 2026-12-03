@@ -131,22 +131,22 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
   };
 
   return (
-    <div className="min-h-screen bg-[#07060B] text-[#F5F3FF] flex flex-col justify-between">
-      <header className="mx-auto flex w-full max-w-6xl items-center justify-between gap-6 px-6 py-4">
-        <div className="flex items-center gap-3 whitespace-nowrap shrink-0">
+    <div className="min-h-screen overflow-x-clip bg-[#07060B] text-[#F5F3FF] flex flex-col justify-between">
+      <header className="mx-auto flex w-full max-w-6xl flex-wrap items-center justify-between gap-3 px-4 py-4 sm:gap-6 sm:px-6">
+        <div className="flex min-w-0 items-center gap-3">
           <img
             src={LOGO_SRC}
             alt="شعار Dream Video AI"
-            className="h-10 w-10 rounded-xl object-cover border border-amber-500/40"
+            className="h-10 w-10 shrink-0 rounded-xl object-cover border border-amber-500/40"
           />
-          <span className="font-display text-lg font-bold tracking-tight text-white">
+          <span className="truncate font-display text-lg font-bold tracking-tight text-white">
             Dream Video AI
           </span>
         </div>
         <PWAInstallButton />
       </header>
 
-      <main className="mx-auto grid w-full max-w-5xl items-center gap-10 px-6 py-8 lg:grid-cols-2">
+      <main className="mx-auto grid w-full max-w-5xl items-center gap-10 px-4 py-8 sm:px-6 lg:grid-cols-2">
         <section className="flex flex-col items-center text-center lg:items-start lg:text-right">
           <div className="relative mb-6 w-56 h-56 sm:w-64 sm:h-64 rounded-3xl overflow-hidden border border-amber-500/35 shadow-[0_0_50px_rgba(147,51,234,0.28)] bg-[#100E18]">
             <img
@@ -178,7 +178,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
                 setMode('code');
                 setError(null);
               }}
-              className={`min-h-[44px] rounded-lg px-3 py-2 text-sm font-semibold transition whitespace-nowrap ${
+              className={`min-h-[44px] min-w-0 rounded-lg px-3 py-2 text-sm font-semibold transition ${
                 mode === 'code'
                   ? 'bg-purple-600 text-white shadow-sm'
                   : 'text-zinc-400 hover:text-white'
@@ -192,7 +192,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
                 setMode('admin');
                 setError(null);
               }}
-              className={`min-h-[44px] rounded-lg px-3 py-2 text-sm font-semibold transition whitespace-nowrap ${
+              className={`min-h-[44px] min-w-0 rounded-lg px-3 py-2 text-sm font-semibold transition ${
                 mode === 'admin'
                   ? 'bg-amber-500 text-black shadow-sm'
                   : 'text-zinc-400 hover:text-white'
@@ -321,7 +321,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
         </section>
       </main>
 
-      <footer className="mx-auto w-full max-w-6xl px-6 py-4 text-center text-xs text-zinc-500">
+      <footer className="mx-auto w-full max-w-6xl px-4 py-4 text-center text-xs text-zinc-500 sm:px-6">
         Dream Video AI — جميع الملفات والأصوات مشفّرة ومحفوظة لكل مستخدم على حدة
       </footer>
     </div>

@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import React, { useCallback, useEffect, useState } from 'react';
 import { apiFetch } from '../lib/api';
+import { fmtDate, fmtDateTime, toWesternDigits } from '../lib/format';
 import type { AdminCodeRow, AuditLogRow } from '../types';
 
 const SERVICE_KEY_FIELDS: { name: string; label: string; hint: string }[] = [
@@ -47,13 +48,22 @@ interface AdminDashboardProps {
   onLogout: () => void;
 }
 
+// The credits field must show Western digits (0-9) only: some phones render
+// or type Arabic-Indic digits, so normalize them to Latin digits on every
+// change and drop any non-digit characters.
+const normalizeDigits = (s: string): string =>
+  toWesternDigits(s).replace(/[^0-9]/g, '');
+
 export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onLogout }) => {
   const [codes, setCodes] = useState<AdminCodeRow[]>([]);
   const [logs, setLogs] = useState<AuditLogRow[]>([]);
   const [tab, setTab] = useState<'codes' | 'logs'>('codes');
   const [label, setLabel] = useState('');
   const [expiryDays, setExpiryDays] = useState(30);
-  const [maxCredits, setMaxCredits] = useState(25);
+  // Kept as a string while editing so the field can be cleared completely;
+  // it is parsed and validated only on submit (see handleGenerateCode).
+  const [maxCredits, setMaxCredits] = useState('25');
+  const [creditsError, setCreditsError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
   const [newlyGeneratedCode, setNewlyGeneratedCode] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
@@ -94,6 +104,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onLogout }) => {
       setError('اكتب اسم العميل أو المشترك أولاً.');
       return;
     }
+    const creditsText = maxCredits.trim();
+    const creditsNum = Number(creditsText);
+    if (!creditsText || !Number.isInteger(creditsNum) || creditsNum < 1) {
+      setCreditsError(
+        'رصيد الفيديوهات لازم يكون رقم صحيح (1 أو أكثر) — راجع الخانة قبل التوليد.',
+      );
+      return;
+    }
+    setCreditsError(null);
     setError(null);
     setCreating(true);
     try {
@@ -101,7 +120,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onLogout }) => {
         code: { plainCode: string };
       }>('/api/admin/codes', {
         method: 'POST',
-        body: JSON.stringify({ label: label.trim(), expiryDays, maxCredits }),
+        body: JSON.stringify({
+          label: label.trim(),
+          expiryDays,
+          maxCredits: creditsNum,
+        }),
       });
       setNewlyGeneratedCode(res.code.plainCode);
       setLabel('');
@@ -175,16 +198,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onLogout }) => {
   };
 
   return (
-    <div className="min-h-screen bg-[#07060B] text-[#F5F3FF]">
+    <div className="min-h-screen overflow-x-clip bg-[#07060B] text-[#F5F3FF]">
       <header className="border-b border-white/10 bg-[#100E18]">
-        <div className="mx-auto flex max-w-6xl items-center justify-between gap-6 px-6 py-4">
-          <div className="flex items-center gap-3 whitespace-nowrap shrink-0">
+        <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3 px-4 py-4 sm:gap-6 sm:px-6">
+          <div className="flex min-w-0 items-center gap-3">
             <img
               src="/assets/aistudio/file_000000007f3c8210ad2824a7f00f9e20_2d6fe531.png"
               alt="Dream Video AI"
-              className="h-9 w-9 rounded-lg object-cover border border-amber-500/40"
+              className="h-9 w-9 shrink-0 rounded-lg object-cover border border-amber-500/40"
             />
-            <span className="font-display text-lg font-bold text-white">
+            <span className="min-w-0 font-display text-base font-bold leading-snug text-white sm:text-lg">
               لوحة تحكم المالك — Dream Video AI
             </span>
           </div>
@@ -210,20 +233,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onLogout }) => {
         </div>
       </header>
 
-      <main className="mx-auto max-w-6xl space-y-8 px-6 py-8">
+      <main className="mx-auto w-full max-w-6xl space-y-8 px-4 py-8 sm:px-6">
         {error && (
           <div className="rounded-xl border border-red-500/40 bg-red-950/40 px-4 py-3 text-sm text-red-200">
             {error}
           </div>
         )}
 
-        <section className="rounded-2xl border border-white/10 bg-[#100E18] p-6">
+        <section className="rounded-2xl border border-white/10 bg-[#100E18] p-4 sm:p-6">
           <h2 className="font-display text-lg font-bold text-white">
             توليد كود تفعيل جديد (مستخدم واحد · جهاز واحد)
           </h2>
           <form
             onSubmit={handleGenerateCode}
-            className="mt-4 grid gap-4 md:grid-cols-4 md:items-end"
+            className="mt-4 grid gap-4 md:grid-cols-4 md:items-end [&>*]:min-w-0"
           >
             <div>
               <label className="block text-xs font-medium text-zinc-300">
@@ -234,7 +257,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onLogout }) => {
                 value={label}
                 onChange={(e) => setLabel(e.target.value)}
                 placeholder="مثال: أحمد مصطفى"
-                className="mt-1.5 w-full min-h-[44px] rounded-xl border border-white/15 bg-[#07060B] px-3.5 text-sm text-white focus:border-amber-500 focus:outline-none"
+                className="mt-1.5 w-full min-w-0 min-h-[44px] rounded-xl border border-white/15 bg-[#07060B] px-3.5 text-sm text-white focus:border-amber-500 focus:outline-none"
               />
             </div>
 
@@ -245,7 +268,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onLogout }) => {
               <select
                 value={expiryDays}
                 onChange={(e) => setExpiryDays(Number(e.target.value))}
-                className="mt-1.5 w-full min-h-[44px] rounded-xl border border-white/15 bg-[#07060B] px-3 text-sm text-white focus:border-amber-500 focus:outline-none"
+                className="mt-1.5 w-full min-w-0 min-h-[44px] rounded-xl border border-white/15 bg-[#07060B] px-3 text-sm text-white focus:border-amber-500 focus:outline-none"
               >
                 <option value={7}>7 أيام</option>
                 <option value={30}>30 يوم (شهر)</option>
@@ -260,13 +283,23 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onLogout }) => {
                 رصيد الفيديوهات (عدّاد الاستخدام)
               </label>
               <input
-                type="number"
-                min={1}
-                max={1000}
+                type="text"
+                inputMode="numeric"
+                pattern="[0-9]*"
+                dir="ltr"
                 value={maxCredits}
-                onChange={(e) => setMaxCredits(Number(e.target.value))}
-                className="mt-1.5 w-full min-h-[44px] rounded-xl border border-white/15 bg-[#07060B] px-3.5 font-mono-num text-sm text-white focus:border-amber-500 focus:outline-none"
+                onChange={(e) => {
+                  setMaxCredits(normalizeDigits(e.target.value));
+                  setCreditsError(null);
+                }}
+                placeholder="25"
+                className="mt-1.5 w-full min-w-0 min-h-[44px] rounded-xl border border-white/15 bg-[#07060B] px-3.5 font-mono-num text-sm text-white focus:border-amber-500 focus:outline-none"
               />
+              {creditsError && (
+                <p className="mt-1.5 text-xs font-medium text-red-300">
+                  {creditsError}
+                </p>
+              )}
             </div>
 
             <button
@@ -287,7 +320,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onLogout }) => {
                 </p>
                 <p
                   dir="ltr"
-                  className="mt-1 font-mono-num text-xl font-bold tracking-wider text-white"
+                  className="mt-1 font-mono-num text-xl font-bold tracking-wider text-white [overflow-wrap:anywhere]"
                 >
                   {newlyGeneratedCode}
                 </p>
@@ -304,7 +337,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onLogout }) => {
           )}
         </section>
 
-        <section className="rounded-2xl border border-white/10 bg-[#100E18] p-6">
+        <section className="rounded-2xl border border-white/10 bg-[#100E18] p-4 sm:p-6">
           <h2 className="font-display text-lg font-bold text-white">
             مفاتيح الخدمات
           </h2>
@@ -319,10 +352,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onLogout }) => {
               return (
                 <div
                   key={field.name}
-                  className="grid gap-3 md:grid-cols-[1fr_auto] md:items-end"
+                  className="grid min-w-0 gap-3 md:grid-cols-[1fr_auto] md:items-end"
                 >
-                  <div>
-                    <label className="flex flex-wrap items-center gap-2 text-xs font-medium text-zinc-300">
+                  <div className="min-w-0">
+                    <label className="flex min-w-0 flex-wrap items-center gap-2 text-xs font-medium text-zinc-300">
                       {field.label}
                       {isSet ? (
                         <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 border border-emerald-500/30 px-2 py-0.5 text-[11px] font-semibold text-emerald-300">
@@ -334,7 +367,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onLogout }) => {
                           غير مُدخل
                         </span>
                       )}
-                      <span className="font-normal text-zinc-500">
+                      <span className="min-w-0 font-normal text-zinc-500 [overflow-wrap:anywhere]">
                         {field.hint}
                       </span>
                     </label>
@@ -354,7 +387,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onLogout }) => {
                           ? '•••••••••• — الصق قيمة جديدة للاستبدال'
                           : 'الصق المفتاح هنا'
                       }
-                      className="mt-1.5 w-full min-h-[44px] rounded-xl border border-white/15 bg-[#07060B] px-3.5 font-mono-num text-sm text-white focus:border-amber-500 focus:outline-none"
+                      className="mt-1.5 w-full min-w-0 min-h-[44px] rounded-xl border border-white/15 bg-[#07060B] px-3.5 font-mono-num text-sm text-white focus:border-amber-500 focus:outline-none"
                     />
                   </div>
                   <button
@@ -381,7 +414,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onLogout }) => {
         </section>
 
         <section>
-          <div className="mb-4 flex items-center gap-2">
+          <div className="mb-4 flex flex-wrap items-center gap-2">
             <button
               type="button"
               onClick={() => setTab('codes')}
@@ -446,9 +479,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onLogout }) => {
                           {c.max_credits - c.used_credits} / {c.max_credits}
                         </td>
                         <td className="px-4 py-3 font-mono-num text-xs text-zinc-400">
-                          {c.expires_at
-                            ? new Date(c.expires_at).toLocaleDateString('ar-EG')
-                            : 'مفتوح'}
+                          {c.expires_at ? fmtDate(c.expires_at) : 'مفتوح'}
                         </td>
                         <td className="px-4 py-3 text-xs">
                           {c.locked_until && new Date(c.locked_until) > new Date() ? (
@@ -535,7 +566,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onLogout }) => {
                   {logs.map((log) => (
                     <tr key={log.id} className="hover:bg-white/[0.02]">
                       <td className="px-4 py-3 font-mono-num text-xs text-zinc-400">
-                        {new Date(log.created_at).toLocaleString('ar-EG')}
+                        {fmtDateTime(log.created_at)}
                       </td>
                       <td className="px-4 py-3 text-xs text-zinc-200">
                         {log.event_type === 'admin_login' ? (

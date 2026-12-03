@@ -8,6 +8,7 @@ import {
 } from 'lucide-react';
 import React, { useCallback, useEffect, useState } from 'react';
 import { apiFetch } from '../lib/api';
+import { fmtDateTime } from '../lib/format';
 import type { ProjectItem, ScheduledPostItem } from '../types';
 
 interface PublishingHubProps {
@@ -191,12 +192,12 @@ export const PublishingHub: React.FC<PublishingHubProps> = ({ projects }) => {
     <div className="space-y-8">
       <section className="grid gap-4 md:grid-cols-2">
         <div className="rounded-2xl border border-white/10 bg-[#100E18] p-5">
-          <div className="flex items-center justify-between gap-4">
-            <div>
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="min-w-0">
               <h3 className="font-display text-base font-bold text-white">
                 حساب يوتيوب (YouTube OAuth)
               </h3>
-              <p className="mt-1 text-xs text-zinc-400">
+              <p className="mt-1 text-xs text-zinc-400 [overflow-wrap:anywhere]">
                 {ytAccount
                   ? `متصل: ${ytAccount.account_name}`
                   : 'ربط رسمي آمن بدون حفظ كلمة المرور'}
@@ -241,12 +242,12 @@ export const PublishingHub: React.FC<PublishingHubProps> = ({ projects }) => {
         </div>
 
         <div className="rounded-2xl border border-white/10 bg-[#100E18] p-5">
-          <div className="flex items-center justify-between gap-4">
-            <div>
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="min-w-0">
               <h3 className="font-display text-base font-bold text-white">
                 حساب تيك توك (TikTok OAuth)
               </h3>
-              <p className="mt-1 text-xs text-zinc-400">
+              <p className="mt-1 text-xs text-zinc-400 [overflow-wrap:anywhere]">
                 {ttAccount
                   ? `متصل: ${ttAccount.account_name}`
                   : 'ربط رسمي آمن لرفع الفيديوهات والجدولة'}
@@ -298,7 +299,7 @@ export const PublishingHub: React.FC<PublishingHubProps> = ({ projects }) => {
 
         {message && (
           <div
-            className={`mt-4 rounded-xl border px-4 py-3 text-sm ${
+            className={`mt-4 rounded-xl border px-4 py-3 text-sm [overflow-wrap:anywhere] ${
               message.type === 'ok'
                 ? 'border-emerald-500/40 bg-emerald-950/30 text-emerald-200'
                 : 'border-red-500/40 bg-red-950/30 text-red-200'
@@ -497,7 +498,7 @@ export const PublishingHub: React.FC<PublishingHubProps> = ({ projects }) => {
                       {post.platform === 'youtube' ? 'YouTube' : 'TikTok'}
                     </td>
                     <td className="py-3 px-3 font-mono-num text-xs text-zinc-400">
-                      {new Date(post.scheduled_at).toLocaleString('ar-EG')}
+                      {fmtDateTime(post.scheduled_at)}
                     </td>
                     <td className="py-3 px-3 text-xs">
                       {post.status === 'published' ? (

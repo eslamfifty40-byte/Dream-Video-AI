@@ -571,9 +571,9 @@ export const FlowStudio: React.FC<FlowStudioProps> = ({
   return (
     <div className="grid gap-6 lg:grid-cols-12">
       {/* Right Column (RTL start): Saved Projects Library + Narrator Face ID Lock */}
-      <aside className="space-y-6 lg:col-span-4">
+      <aside className="min-w-0 space-y-6 lg:col-span-4">
         <section className="rounded-2xl border border-white/10 bg-[#100E18] p-5">
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 className="font-display text-base font-bold text-white">
               مكتبة مشاريعي ({projects.length})
             </h2>
@@ -647,7 +647,7 @@ export const FlowStudio: React.FC<FlowStudioProps> = ({
 
         {/* Narrator Portrait + Face ID Lock */}
         <section className="rounded-2xl border border-white/10 bg-[#100E18] p-5">
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 className="font-display text-base font-bold text-white">
               صورة الراوي (Face ID Lock)
             </h2>
@@ -658,7 +658,7 @@ export const FlowStudio: React.FC<FlowStudioProps> = ({
               </span>
             )}
           </div>
-          <p className="mt-1.5 text-xs leading-relaxed text-zinc-400">
+          <p className="mt-1.5 text-xs leading-relaxed text-zinc-400 [overflow-wrap:anywhere]">
             ارفع صورة الشخص الذي سيحكي القصة — الملامح ولون البشرة والشعر مقفولة تماماً في كل الفريمات مع تحريك الشفايف والعيون والرأس.
           </p>
 
@@ -675,7 +675,7 @@ export const FlowStudio: React.FC<FlowStudioProps> = ({
               )}
             </div>
 
-            <div className="flex-1 space-y-2">
+            <div className="min-w-0 flex-1 space-y-2">
               <label className="flex min-h-[44px] cursor-pointer items-center justify-center gap-2 rounded-xl border border-purple-500/40 bg-purple-600/15 px-4 py-2 text-xs font-bold text-purple-200 hover:bg-purple-600/25">
                 <Upload className="h-4 w-4" />
                 {hasNarratorImage ? 'تغيير صورة الراوي' : 'رفع صورة الراوي'}
@@ -687,7 +687,7 @@ export const FlowStudio: React.FC<FlowStudioProps> = ({
                 />
               </label>
               {faceLockInfo && (
-                <p className="text-[11px] leading-relaxed text-zinc-400">
+                <p className="text-[11px] leading-relaxed text-zinc-400 [overflow-wrap:anywhere]">
                   {faceLockInfo.faceDescription}
                 </p>
               )}
@@ -697,7 +697,7 @@ export const FlowStudio: React.FC<FlowStudioProps> = ({
 
         {/* Egyptian Voice Library + Custom Cloned Voices */}
         <section className="rounded-2xl border border-white/10 bg-[#100E18] p-5">
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 className="font-display text-base font-bold text-white">
               أصوات اللهجة المصرية
             </h2>
@@ -854,7 +854,7 @@ export const FlowStudio: React.FC<FlowStudioProps> = ({
       </aside>
 
       {/* Main Studio Area */}
-      <div className="space-y-6 lg:col-span-8">
+      <div className="min-w-0 space-y-6 lg:col-span-8">
         {studioAlert && (
           <div
             role="alert"

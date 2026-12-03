@@ -21,6 +21,12 @@
     scroll-behavior: smooth;
   }
 
+  /* Owner rule: the app must fit the phone screen exactly — no page may
+     ever scroll or clip sideways. */
+  html, body {
+    overflow-x: clip;
+  }
+
   h1, h2, h3, h4, .font-display {
     font-family: var(--font-display);
   }
