@@ -482,14 +482,20 @@ async function generateMoodBackgroundMusic(
  * Two live, free Gradio Spaces are tried in order (both verified against
  * their published /config and API info on 2026-12-03):
  *  1) kevinwang676/SadTalker — classic SadTalker (head, eyes and lips move
- *     together), legacy Gradio 3 queue protocol (/upload + /queue/join +
- *     /queue/data SSE). Inputs: [source_image, driven_audio, preprocess
- *     'crop', still_mode false, gfpgan false, batch_size 2, resolution
- *     256, pose_style 0] -> [generated video].
+ *     together), Gradio 3.37 queue protocol (/upload + /queue/join +
+ *     /queue/data SSE). Under current HF hosting the root /queue/join can
+ *     answer 404, so the join is dual-path: /queue/join first, then
+ *     /gradio_api/queue/join, mirroring the winning prefix for the data
+ *     stream and file downloads. Inputs: [source_image, driven_audio,
+ *     preprocess 'crop', still_mode false, gfpgan false, batch_size 2,
+ *     resolution 256, pose_style 0] -> [generated video].
  *     https://huggingface.co/spaces/kevinwang676/SadTalker
  *     (The official vinthony/SadTalker Space was in an error state.)
- *  2) fffiloni/EchoMimic — audio-driven portrait animation, modern
- *     Gradio /gradio_api protocol, named endpoint /generate_video.
+ *  2) fffiloni/EchoMimic — audio-driven portrait animation, now running
+ *     Gradio 6: the old /gradio_api/queue/* API is gone (404), so it uses
+ *     the call protocol — POST /gradio_api/call/v2/generate_video ->
+ *     event_id, then GET /gradio_api/call/generate_video/<event_id> as
+ *     an SSE stream until the 'complete' event carries the output video.
  *     Inputs: [image, audio, width, height, length_frames, seed,
  *     facemask_dilation, facecrop_dilation, context_frames,
  *     context_overlap, cfg, steps, sample_rate, fps, device].
@@ -498,8 +504,10 @@ async function generateMoodBackgroundMusic(
  * The owner's HF_TOKEN is sent as a bearer token (queue priority where a
  * Space honours it). Any failure returns null so the caller silently
  * falls through to Replicate SadTalker / Wav2Lip / the overlay engine.
- * Public Spaces share free GPUs, so queues can exceed the deadline —
- * the fall-through is by design, not an error.
+ * Public Spaces share free GPUs/CPUs, so each Space gets its own
+ * generous budget (default 8 minutes, DVA_HF_ANIMATOR_TIMEOUT_MS) —
+ * production renders animate scenes sequentially and per-scene patience
+ * is required.
  */
 function hfAuthHeaders(token: string): Record<string, string> {
   return { Authorization: `Bearer ${token}` };
@@ -537,20 +545,33 @@ async function hfUploadFile(
   return Array.isArray(paths) && typeof paths[0] === 'string' ? paths[0] : null;
 }
 
-/** Reads a Gradio SSE queue stream until completion / failure / deadline. */
+/**
+ * Reads a Gradio SSE queue/call stream until completion / failure /
+ * deadline. `label` (e.g. 'sadtalker') enables a progress line every
+ * ~30s of queue wait so long free-Space queues stay visible in the log.
+ */
 async function hfReadQueueStream(
   res: Response,
   deadline: number,
+  label?: string,
 ): Promise<Array<unknown> | null> {
   if (!res.ok || !res.body) return null;
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
   let lastEvent = '';
+  const startedAt = Date.now();
+  let lastProgressLog = startedAt;
   try {
     while (Date.now() < deadline) {
       const { done, value } = await reader.read();
       if (done) break;
+      if (label && Date.now() - lastProgressLog >= 30_000) {
+        lastProgressLog = Date.now();
+        console.log(
+          `[animator] ${label} still waiting… ${Math.round((Date.now() - startedAt) / 1000)}s`,
+        );
+      }
       buffer += decoder.decode(value, { stream: true });
       const lines = buffer.split('\n');
       buffer = lines.pop() || '';
@@ -566,11 +587,19 @@ async function hfReadQueueStream(
           output?: { data?: Array<unknown> };
           data?: Array<unknown>;
         };
+        let parsed: unknown;
         try {
-          payload = JSON.parse(trimmed.slice('data:'.length).trim()) as typeof payload;
+          parsed = JSON.parse(trimmed.slice('data:'.length).trim());
         } catch {
           continue;
         }
+        // Gradio 6 call protocol: the 'complete' event's data line IS the
+        // output array itself ([FileData, ...]), not an object wrapper.
+        if (Array.isArray(parsed)) {
+          if (lastEvent === 'complete') return parsed;
+          continue;
+        }
+        payload = parsed as typeof payload;
         if (payload.msg === 'process_failed' || lastEvent === 'error') {
           console.error(
             `[provider-error] hf space queue: process failed (${payload.msg || lastEvent})`,
@@ -637,38 +666,57 @@ async function hfSadTalkerAnimate(params: {
     orig_name: orig,
   });
   const sessionHash = crypto.randomBytes(8).toString('hex');
-  const joinRes = await fetch(`${base}/queue/join`, {
-    method: 'POST',
-    headers: {
-      ...hfAuthHeaders(params.token),
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      fn_index: 0,
-      session_hash: sessionHash,
-      data: [
-        fileRef(imgPath, 'narrator.png'),
-        fileRef(audioPath, 'speech.wav'),
-        'crop',
-        false,
-        false,
-        2,
-        256,
-        0,
-      ],
-    }),
-    signal: AbortSignal.timeout(Math.min(15000, remain())),
+  const joinBody = JSON.stringify({
+    fn_index: 0,
+    session_hash: sessionHash,
+    data: [
+      fileRef(imgPath, 'narrator.png'),
+      fileRef(audioPath, 'speech.wav'),
+      'crop',
+      false,
+      false,
+      2,
+      256,
+      0,
+    ],
   });
-  if (!joinRes.ok) {
-    logProviderError('hf sadtalker queue/join', new Error(`HTTP ${joinRes.status}`));
-    return null;
+  // Dual-path join: under current HF hosting the root /queue/join can
+  // answer 404 for this Gradio 3 Space while /gradio_api/queue/join
+  // serves the same queue. Try root first, fall back on 404 only, and
+  // mirror the winning prefix for the data stream + file downloads.
+  const joinPaths = ['/queue/join', '/gradio_api/queue/join'] as const;
+  let joinPrefix: '' | '/gradio_api' | null = null;
+  for (const joinPath of joinPaths) {
+    const joinRes = await fetch(`${base}${joinPath}`, {
+      method: 'POST',
+      headers: {
+        ...hfAuthHeaders(params.token),
+        'Content-Type': 'application/json',
+      },
+      body: joinBody,
+      signal: AbortSignal.timeout(Math.min(15000, remain())),
+    });
+    if (joinRes.ok) {
+      joinPrefix = joinPath === '/queue/join' ? '' : '/gradio_api';
+      console.log(`[animator] sadtalker join via ${joinPath}`);
+      break;
+    }
+    logProviderError(
+      `hf sadtalker queue/join (${joinPath})`,
+      new Error(`HTTP ${joinRes.status}`),
+    );
+    if (joinRes.status !== 404) return null;
   }
+  if (joinPrefix === null) return null;
 
-  const streamRes = await fetch(`${base}/queue/data?session_hash=${sessionHash}`, {
-    headers: hfAuthHeaders(params.token),
-    signal: AbortSignal.timeout(remain()),
-  });
-  const data = await hfReadQueueStream(streamRes, params.deadline);
+  const streamRes = await fetch(
+    `${base}${joinPrefix}/queue/data?session_hash=${sessionHash}`,
+    {
+      headers: hfAuthHeaders(params.token),
+      signal: AbortSignal.timeout(remain()),
+    },
+  );
+  const data = await hfReadQueueStream(streamRes, params.deadline, 'sadtalker');
   const out = data?.[0] as
     | string
     | { name?: string; path?: string; url?: string }
@@ -679,7 +727,7 @@ async function hfSadTalkerAnimate(params: {
     typeof out === 'object' && out.url
       ? out.url
       : outPath
-        ? `${base}/file/${outPath.replace(/^\//, '')}`
+        ? `${base}${joinPrefix}/file/${outPath.replace(/^\//, '')}`
         : null;
   if (!outUrl) return null;
   const videoRes = await fetch(outUrl, {
@@ -736,7 +784,11 @@ async function hfEchoMimicAnimate(params: {
     48,
     Math.min(600, Math.round(params.targetDur * 24)),
   );
-  const joinRes = await fetch(`${base}/gradio_api/queue/generate_video`, {
+  // Gradio 6 call protocol (the /gradio_api/queue/* API was removed and
+  // answers 404): POST /gradio_api/call/v2/<endpoint> returns an event
+  // id; GET /gradio_api/call/<endpoint>/<event_id> streams SSE until the
+  // 'complete' event carries the output array.
+  const callRes = await fetch(`${base}/gradio_api/call/v2/generate_video`, {
     method: 'POST',
     headers: {
       ...hfAuthHeaders(params.token),
@@ -755,7 +807,7 @@ async function hfEchoMimicAnimate(params: {
         12,
         3,
         2.5,
-        20,
+        30,
         16000,
         24,
         'cuda',
@@ -763,21 +815,22 @@ async function hfEchoMimicAnimate(params: {
     }),
     signal: AbortSignal.timeout(Math.min(15000, remain())),
   });
-  if (!joinRes.ok) {
-    logProviderError('hf echomimic queue/generate_video', new Error(`HTTP ${joinRes.status}`));
+  if (!callRes.ok) {
+    logProviderError('hf echomimic call/v2/generate_video', new Error(`HTTP ${callRes.status}`));
     return null;
   }
-  const joinJson = (await joinRes.json()) as { event_id?: string };
-  if (!joinJson.event_id) return null;
+  const callJson = (await callRes.json()) as { event_id?: string };
+  if (!callJson.event_id) return null;
+  console.log('[animator] echomimic call via /gradio_api/call/v2/generate_video');
 
   const streamRes = await fetch(
-    `${base}/gradio_api/queue/data?event_id=${joinJson.event_id}`,
+    `${base}/gradio_api/call/generate_video/${callJson.event_id}`,
     {
       headers: hfAuthHeaders(params.token),
       signal: AbortSignal.timeout(remain()),
     },
   );
-  const data = await hfReadQueueStream(streamRes, params.deadline);
+  const data = await hfReadQueueStream(streamRes, params.deadline, 'echomimic');
   const out = data?.[0] as { path?: string; url?: string } | undefined;
   if (!out) return null;
   const outUrl =
@@ -796,8 +849,20 @@ async function hfEchoMimicAnimate(params: {
 }
 
 /**
- * Tries the free HF Spaces in order under one shared ~115s deadline.
+ * Per-Space time budget for the free HF animator: CPU SadTalker and
+ * ZeroGPU EchoMimic queues + renders routinely take minutes, so each
+ * Space gets its own generous budget (default 8 minutes, overridable
+ * via DVA_HF_ANIMATOR_TIMEOUT_MS). Uploads count inside the budget.
+ */
+function hfAnimatorTimeoutMs(): number {
+  const raw = Number(process.env.DVA_HF_ANIMATOR_TIMEOUT_MS);
+  return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 8 * 60_000;
+}
+
+/**
+ * Tries the free HF Spaces in order, each under its own deadline.
  * Returns the downloaded talking-head video plus a provider tag.
+ * Scenes animate sequentially — no parallel Space calls.
  */
 export async function animateNarratorWithFreeHfSpaces(params: {
   token: string;
@@ -805,33 +870,31 @@ export async function animateNarratorWithFreeHfSpaces(params: {
   audioBuffer: Buffer;
   targetDur: number;
 }): Promise<{ videoBuffer: Buffer; tag: string } | null> {
-  const overallDeadline = Date.now() + 115_000;
+  const perSpaceMs = hfAnimatorTimeoutMs();
   try {
     const sad = await hfSadTalkerAnimate({
       token: params.token,
       imageBuffer: params.imageBuffer,
       audioBuffer: params.audioBuffer,
-      deadline: Math.min(overallDeadline, Date.now() + 70_000),
+      deadline: Date.now() + perSpaceMs,
     });
     if (sad) return { videoBuffer: sad, tag: 'hf-sadtalker-free' };
   } catch (err) {
     // Try the next free Space — failure logged for diagnosis.
     logProviderError('hf sadtalker space', err);
   }
-  if (Date.now() < overallDeadline - 15_000) {
-    try {
-      const echo = await hfEchoMimicAnimate({
-        token: params.token,
-        imageBuffer: params.imageBuffer,
-        audioBuffer: params.audioBuffer,
-        targetDur: params.targetDur,
-        deadline: overallDeadline,
-      });
-      if (echo) return { videoBuffer: echo, tag: 'hf-echomimic-free' };
-    } catch (err) {
-      // Fall through to the paid/overlay chain — failure logged.
-      logProviderError('hf echomimic space', err);
-    }
+  try {
+    const echo = await hfEchoMimicAnimate({
+      token: params.token,
+      imageBuffer: params.imageBuffer,
+      audioBuffer: params.audioBuffer,
+      targetDur: params.targetDur,
+      deadline: Date.now() + perSpaceMs,
+    });
+    if (echo) return { videoBuffer: echo, tag: 'hf-echomimic-free' };
+  } catch (err) {
+    // Fall through to the paid/overlay chain — failure logged.
+    logProviderError('hf echomimic space', err);
   }
   return null;
 }
