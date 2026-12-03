@@ -639,15 +639,19 @@ async function hfReadQueueStream(
 }
 
 /**
- * PRIMARY free animator (v1.2.3): akin23/SadTalker-API — a maintained,
- * purpose-built SadTalker API Space on Gradio 5.25.2. Its named
- * endpoint /predict takes exactly two FileData params in order
- * (source_image, driven_audio) and returns one VideoData object
- * {video: FileData, subtitles: FileData|null}. Protocol: multipart
- * upload to /gradio_api/upload, join via POST /gradio_api/queue/predict,
- * stream the result from /gradio_api/queue/data?event_id=… (SSE,
- * read by the shared hfReadQueueStream), then download the result
- * video from .video.url or /gradio_api/file/<.video.path>.
+ * PRIMARY free animator (v1.2.3, call protocol since v1.2.4):
+ * akin23/SadTalker-API — a maintained, purpose-built SadTalker API
+ * Space on Gradio 5.25.2. Its named endpoint /predict takes exactly
+ * two FileData params in order (source_image, driven_audio) and
+ * returns one VideoData object {video: FileData, subtitles:
+ * FileData|null}. Protocol: multipart upload to /gradio_api/upload,
+ * join via POST /gradio_api/call/predict (the legacy /queue/* routes
+ * are GONE on current HF hosting — every one 404s, probed live
+ * 2026-12-03; on a 404 from the plain call path, retry once against
+ * /gradio_api/call/v2/predict), stream the result from
+ * /gradio_api/call/predict/<event_id> (SSE, read by the shared
+ * hfReadQueueStream), then download the result video from .video.url
+ * or /gradio_api/file/<.video.path>.
  */
 async function hfSadTalkerApiAnimate(params: {
   token: string;
@@ -686,53 +690,83 @@ async function hfSadTalkerApiAnimate(params: {
     mime_type: mime,
     meta: { _type: 'gradio.FileData' },
   });
-  const joinRes = await fetch(`${base}/gradio_api/queue/predict`, {
-    method: 'POST',
-    headers: {
-      ...hfAuthHeaders(params.token),
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      data: [
-        fileData(imgPath, 'narrator.png', 'image/png'),
-        fileData(audioPath, 'speech.wav', 'audio/wav'),
-      ],
-    }),
-    signal: AbortSignal.timeout(Math.min(20000, remain())),
+  const callBody = JSON.stringify({
+    data: [
+      fileData(imgPath, 'narrator.png', 'image/png'),
+      fileData(audioPath, 'speech.wav', 'audio/wav'),
+    ],
   });
-  if (!joinRes.ok) {
+  // Call protocol (v1.2.4): POST /gradio_api/call/predict returns
+  // {event_id}; the result streams from GET
+  // /gradio_api/call/predict/<event_id>. If the plain call join 404s,
+  // retry once against the v2-mirrored join path with the same body.
+  const joinPaths = [
+    '/gradio_api/call/predict',
+    '/gradio_api/call/v2/predict',
+  ] as const;
+  let eventId: string | null = null;
+  let usedJoinPath: string | null = null;
+  for (const joinPath of joinPaths) {
+    const joinRes = await fetch(`${base}${joinPath}`, {
+      method: 'POST',
+      headers: {
+        ...hfAuthHeaders(params.token),
+        'Content-Type': 'application/json',
+      },
+      body: callBody,
+      signal: AbortSignal.timeout(Math.min(20000, remain())),
+    });
+    if (joinRes.ok) {
+      const joinJson = (await joinRes.json()) as { event_id?: string };
+      if (!joinJson.event_id) {
+        logProviderError(
+          `hf sadtalker-api call join (${joinPath})`,
+          new Error('join response carried no event_id'),
+        );
+        return null;
+      }
+      eventId = joinJson.event_id;
+      usedJoinPath = joinPath;
+      break;
+    }
     const errBody = await joinRes.text().catch(() => '');
     logProviderError(
-      'hf sadtalker-api queue/predict',
+      `hf sadtalker-api call join (${joinPath})`,
       new Error(`HTTP ${joinRes.status} body: ${errBody.slice(0, 300)}`),
     );
-    return null;
+    if (joinRes.status !== 404) return null;
   }
-  const joinJson = (await joinRes.json()) as { event_id?: string };
-  if (!joinJson.event_id) {
-    logProviderError(
-      'hf sadtalker-api queue/predict',
-      new Error('join response carried no event_id'),
-    );
-    return null;
-  }
-  console.log('[animator] sadtalker-api join via /gradio_api/queue/predict');
+  if (!eventId || !usedJoinPath) return null;
+  console.log(`[animator] sadtalker-api join via ${usedJoinPath}`);
 
-  const streamRes = await fetch(
-    `${base}/gradio_api/queue/data?event_id=${encodeURIComponent(joinJson.event_id)}`,
-    {
+  // Gradio serves the result stream at the UNVERSIONED call path in
+  // both cases; only if a v2 join's stream 404s there, fall back to
+  // the v2-mirrored stream path.
+  const streamPaths =
+    usedJoinPath === '/gradio_api/call/v2/predict'
+      ? [
+          `/gradio_api/call/predict/${encodeURIComponent(eventId)}`,
+          `/gradio_api/call/v2/predict/${encodeURIComponent(eventId)}`,
+        ]
+      : [`/gradio_api/call/predict/${encodeURIComponent(eventId)}`];
+  let streamRes: Response | null = null;
+  for (const streamPath of streamPaths) {
+    const res = await fetch(`${base}${streamPath}`, {
       headers: hfAuthHeaders(params.token),
       signal: AbortSignal.timeout(remain()),
-    },
-  );
-  if (!streamRes.ok) {
-    const errBody = await streamRes.text().catch(() => '');
+    });
+    if (res.ok) {
+      streamRes = res;
+      break;
+    }
+    const errBody = await res.text().catch(() => '');
     logProviderError(
-      'hf sadtalker-api queue/data',
-      new Error(`HTTP ${streamRes.status} body: ${errBody.slice(0, 300)}`),
+      `hf sadtalker-api call stream (${streamPath})`,
+      new Error(`HTTP ${res.status} body: ${errBody.slice(0, 300)}`),
     );
-    return null;
+    if (res.status !== 404) return null;
   }
+  if (!streamRes) return null;
   const data = await hfReadQueueStream(
     streamRes,
     params.deadline,
@@ -765,7 +799,7 @@ async function hfSadTalkerApiAnimate(params: {
   const buf = Buffer.from(await videoRes.arrayBuffer());
   if (buf.length <= 10000) return null;
   console.log(
-    `[animator] sadtalker-api ok in ${Math.round((Date.now() - startedAt) / 1000)}s`,
+    `[animator] sadtalker-api ok via ${usedJoinPath} in ${Math.round((Date.now() - startedAt) / 1000)}s`,
   );
   return buf;
 }
