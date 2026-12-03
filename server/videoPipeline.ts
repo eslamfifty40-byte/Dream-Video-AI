@@ -283,6 +283,342 @@ async function generateMoodBackgroundMusic(
   ]);
 }
 
+/**
+ * FREE talking-head animation through public Hugging Face Spaces.
+ *
+ * Two live, free Gradio Spaces are tried in order (both verified against
+ * their published /config and API info on 2026-12-03):
+ *  1) kevinwang676/SadTalker — classic SadTalker (head, eyes and lips move
+ *     together), legacy Gradio 3 queue protocol (/upload + /queue/join +
+ *     /queue/data SSE). Inputs: [source_image, driven_audio, preprocess
+ *     'crop', still_mode false, gfpgan false, batch_size 2, resolution
+ *     256, pose_style 0] -> [generated video].
+ *     https://huggingface.co/spaces/kevinwang676/SadTalker
+ *     (The official vinthony/SadTalker Space was in an error state.)
+ *  2) fffiloni/EchoMimic — audio-driven portrait animation, modern
+ *     Gradio /gradio_api protocol, named endpoint /generate_video.
+ *     Inputs: [image, audio, width, height, length_frames, seed,
+ *     facemask_dilation, facecrop_dilation, context_frames,
+ *     context_overlap, cfg, steps, sample_rate, fps, device].
+ *     https://huggingface.co/spaces/fffiloni/EchoMimic
+ *
+ * The owner's HF_TOKEN is sent as a bearer token (queue priority where a
+ * Space honours it). Any failure returns null so the caller silently
+ * falls through to Replicate SadTalker / Wav2Lip / the overlay engine.
+ * Public Spaces share free GPUs, so queues can exceed the deadline —
+ * the fall-through is by design, not an error.
+ */
+function hfAuthHeaders(token: string): Record<string, string> {
+  return { Authorization: `Bearer ${token}` };
+}
+
+async function hfUploadFile(
+  base: string,
+  apiPrefix: string,
+  token: string,
+  buffer: Buffer,
+  filename: string,
+  mime: string,
+  timeoutMs: number,
+): Promise<string | null> {
+  const form = new FormData();
+  form.append(
+    'files',
+    new Blob([new Uint8Array(buffer)], { type: mime }),
+    filename,
+  );
+  const res = await fetch(`${base}${apiPrefix}/upload`, {
+    method: 'POST',
+    headers: hfAuthHeaders(token),
+    body: form,
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (!res.ok) return null;
+  const paths = (await res.json()) as string[];
+  return Array.isArray(paths) && typeof paths[0] === 'string' ? paths[0] : null;
+}
+
+/** Reads a Gradio SSE queue stream until completion / failure / deadline. */
+async function hfReadQueueStream(
+  res: Response,
+  deadline: number,
+): Promise<Array<unknown> | null> {
+  if (!res.ok || !res.body) return null;
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let lastEvent = '';
+  try {
+    while (Date.now() < deadline) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split('\n');
+      buffer = lines.pop() || '';
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (trimmed.startsWith('event:')) {
+          lastEvent = trimmed.slice('event:'.length).trim();
+          continue;
+        }
+        if (!trimmed.startsWith('data:')) continue;
+        let payload: {
+          msg?: string;
+          output?: { data?: Array<unknown> };
+          data?: Array<unknown>;
+        };
+        try {
+          payload = JSON.parse(trimmed.slice('data:'.length).trim()) as typeof payload;
+        } catch {
+          continue;
+        }
+        if (payload.msg === 'process_failed' || lastEvent === 'error') {
+          return null;
+        }
+        // Legacy Gradio 3: { msg: 'process_completed', output: { data } }
+        if (payload.msg === 'process_completed' && payload.output?.data) {
+          return payload.output.data;
+        }
+        // Modern Gradio API: SSE event 'complete' carrying { data }
+        if (lastEvent === 'complete' && Array.isArray(payload.data)) {
+          return payload.data;
+        }
+      }
+    }
+  } catch {
+    return null;
+  } finally {
+    try {
+      await reader.cancel();
+    } catch {
+      // Ignore stream cleanup errors
+    }
+  }
+  return null;
+}
+
+async function hfSadTalkerAnimate(params: {
+  token: string;
+  imageBuffer: Buffer;
+  audioBuffer: Buffer;
+  deadline: number;
+}): Promise<Buffer | null> {
+  const base = 'https://kevinwang676-sadtalker.hf.space';
+  const remain = () => Math.max(1000, params.deadline - Date.now());
+
+  const imgPath = await hfUploadFile(
+    base,
+    '',
+    params.token,
+    params.imageBuffer,
+    'narrator.png',
+    'image/png',
+    Math.min(20000, remain()),
+  );
+  if (!imgPath) return null;
+  const audioPath = await hfUploadFile(
+    base,
+    '',
+    params.token,
+    params.audioBuffer,
+    'speech.wav',
+    'audio/wav',
+    Math.min(20000, remain()),
+  );
+  if (!audioPath) return null;
+
+  const fileRef = (p: string, orig: string) => ({
+    name: p,
+    data: p,
+    is_file: true,
+    orig_name: orig,
+  });
+  const sessionHash = crypto.randomBytes(8).toString('hex');
+  const joinRes = await fetch(`${base}/queue/join`, {
+    method: 'POST',
+    headers: {
+      ...hfAuthHeaders(params.token),
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      fn_index: 0,
+      session_hash: sessionHash,
+      data: [
+        fileRef(imgPath, 'narrator.png'),
+        fileRef(audioPath, 'speech.wav'),
+        'crop',
+        false,
+        false,
+        2,
+        256,
+        0,
+      ],
+    }),
+    signal: AbortSignal.timeout(Math.min(15000, remain())),
+  });
+  if (!joinRes.ok) return null;
+
+  const streamRes = await fetch(`${base}/queue/data?session_hash=${sessionHash}`, {
+    headers: hfAuthHeaders(params.token),
+    signal: AbortSignal.timeout(remain()),
+  });
+  const data = await hfReadQueueStream(streamRes, params.deadline);
+  const out = data?.[0] as
+    | string
+    | { name?: string; path?: string; url?: string }
+    | undefined;
+  if (!out) return null;
+  const outPath = typeof out === 'string' ? out : out.name || out.path;
+  const outUrl =
+    typeof out === 'object' && out.url
+      ? out.url
+      : outPath
+        ? `${base}/file/${outPath.replace(/^\//, '')}`
+        : null;
+  if (!outUrl) return null;
+  const videoRes = await fetch(outUrl, {
+    headers: hfAuthHeaders(params.token),
+    signal: AbortSignal.timeout(Math.min(30000, remain())),
+  });
+  if (!videoRes.ok) return null;
+  const buf = Buffer.from(await videoRes.arrayBuffer());
+  return buf.length > 10000 ? buf : null;
+}
+
+async function hfEchoMimicAnimate(params: {
+  token: string;
+  imageBuffer: Buffer;
+  audioBuffer: Buffer;
+  targetDur: number;
+  deadline: number;
+}): Promise<Buffer | null> {
+  const base = 'https://fffiloni-echomimic.hf.space';
+  const remain = () => Math.max(1000, params.deadline - Date.now());
+
+  const imgPath = await hfUploadFile(
+    base,
+    '/gradio_api',
+    params.token,
+    params.imageBuffer,
+    'narrator.png',
+    'image/png',
+    Math.min(20000, remain()),
+  );
+  if (!imgPath) return null;
+  const audioPath = await hfUploadFile(
+    base,
+    '/gradio_api',
+    params.token,
+    params.audioBuffer,
+    'speech.wav',
+    'audio/wav',
+    Math.min(20000, remain()),
+  );
+  if (!audioPath) return null;
+
+  const fileData = (p: string, orig: string, mime: string) => ({
+    path: p,
+    orig_name: orig,
+    mime_type: mime,
+    meta: { _type: 'gradio.FileData' },
+  });
+  // EchoMimic 'Length' is a frame count at its FPS (24).
+  const lengthFrames = Math.max(
+    48,
+    Math.min(600, Math.round(params.targetDur * 24)),
+  );
+  const joinRes = await fetch(`${base}/gradio_api/queue/generate_video`, {
+    method: 'POST',
+    headers: {
+      ...hfAuthHeaders(params.token),
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      data: [
+        fileData(imgPath, 'narrator.png', 'image/png'),
+        fileData(audioPath, 'speech.wav', 'audio/wav'),
+        512,
+        512,
+        lengthFrames,
+        420,
+        0.1,
+        0.5,
+        12,
+        3,
+        2.5,
+        20,
+        16000,
+        24,
+        'cuda',
+      ],
+    }),
+    signal: AbortSignal.timeout(Math.min(15000, remain())),
+  });
+  if (!joinRes.ok) return null;
+  const joinJson = (await joinRes.json()) as { event_id?: string };
+  if (!joinJson.event_id) return null;
+
+  const streamRes = await fetch(
+    `${base}/gradio_api/queue/data?event_id=${joinJson.event_id}`,
+    {
+      headers: hfAuthHeaders(params.token),
+      signal: AbortSignal.timeout(remain()),
+    },
+  );
+  const data = await hfReadQueueStream(streamRes, params.deadline);
+  const out = data?.[0] as { path?: string; url?: string } | undefined;
+  if (!out) return null;
+  const outUrl =
+    out.url || (out.path ? `${base}/gradio_api/file/${out.path}` : null);
+  if (!outUrl) return null;
+  const videoRes = await fetch(outUrl, {
+    headers: hfAuthHeaders(params.token),
+    signal: AbortSignal.timeout(Math.min(30000, remain())),
+  });
+  if (!videoRes.ok) return null;
+  const buf = Buffer.from(await videoRes.arrayBuffer());
+  return buf.length > 10000 ? buf : null;
+}
+
+/**
+ * Tries the free HF Spaces in order under one shared ~115s deadline.
+ * Returns the downloaded talking-head video plus a provider tag.
+ */
+async function animateNarratorWithFreeHfSpaces(params: {
+  token: string;
+  imageBuffer: Buffer;
+  audioBuffer: Buffer;
+  targetDur: number;
+}): Promise<{ videoBuffer: Buffer; tag: string } | null> {
+  const overallDeadline = Date.now() + 115_000;
+  try {
+    const sad = await hfSadTalkerAnimate({
+      token: params.token,
+      imageBuffer: params.imageBuffer,
+      audioBuffer: params.audioBuffer,
+      deadline: Math.min(overallDeadline, Date.now() + 70_000),
+    });
+    if (sad) return { videoBuffer: sad, tag: 'hf-sadtalker-free' };
+  } catch {
+    // Try the next free Space
+  }
+  if (Date.now() < overallDeadline - 15_000) {
+    try {
+      const echo = await hfEchoMimicAnimate({
+        token: params.token,
+        imageBuffer: params.imageBuffer,
+        audioBuffer: params.audioBuffer,
+        targetDur: params.targetDur,
+        deadline: overallDeadline,
+      });
+      if (echo) return { videoBuffer: echo, tag: 'hf-echomimic-free' };
+    } catch {
+      // Fall through to the paid/overlay chain
+    }
+  }
+  return null;
+}
+
 async function renderSingleSceneClip(params: {
   projectId: string;
   ownerCodeId: string;
@@ -334,9 +670,91 @@ async function renderSingleSceneClip(params: {
   if (params.scene.type === 'narrator' && params.narratorPortraitPath && params.overlays) {
     let narratorAnimated = false;
 
+    // Free-First Narrator Animator: public Hugging Face Spaces (SadTalker,
+    // then EchoMimic) using HF_TOKEN — real head/eye/lip motion at no cost,
+    // with strict Face ID Lock verification before the result is accepted.
+    const hfToken = process.env.HF_TOKEN?.trim();
+    if (hfToken && params.narratorBuffer) {
+      try {
+        const animated = await animateNarratorWithFreeHfSpaces({
+          token: hfToken,
+          imageBuffer: params.narratorBuffer,
+          audioBuffer: fs.readFileSync(speechWavPath),
+          targetDur,
+        });
+        if (animated) {
+          const rawHfPath = `${sceneMp4Path}.hf.mp4`;
+          const normalizedCandPath = `${sceneMp4Path}.hfcand.mp4`;
+          const framePath = `${sceneMp4Path}.hfframe.jpg`;
+          try {
+            fs.writeFileSync(rawHfPath, animated.videoBuffer);
+
+            // Normalize dimensions/fps/audio for seamless concat
+            await execFileAsync('ffmpeg', [
+              '-y',
+              '-i',
+              rawHfPath,
+              '-i',
+              speechWavPath,
+              '-vf',
+              `scale=${params.dims.w}:${params.dims.h}:force_original_aspect_ratio=increase,crop=${params.dims.w}:${params.dims.h},fps=25,format=yuv420p`,
+              '-map',
+              '0:v',
+              '-map',
+              '1:a',
+              '-c:v',
+              'libx264',
+              '-preset',
+              'veryfast',
+              '-crf',
+              '23',
+              '-c:a',
+              'aac',
+              '-b:a',
+              '128k',
+              '-shortest',
+              normalizedCandPath,
+            ]);
+
+            await execFileAsync('ffmpeg', [
+              '-y',
+              '-i',
+              normalizedCandPath,
+              '-vframes',
+              '1',
+              framePath,
+            ]);
+            if (fs.existsSync(framePath)) {
+              const check = await verifyFaceIdentityConsistency(
+                params.narratorBuffer,
+                fs.readFileSync(framePath),
+              );
+              if (check.matched) {
+                fs.renameSync(normalizedCandPath, sceneMp4Path);
+                usedProvider += `+${animated.tag}-face-verified`;
+                narratorAnimated = true;
+              }
+            }
+          } finally {
+            for (const tmp of [rawHfPath, normalizedCandPath, framePath]) {
+              if (fs.existsSync(tmp)) {
+                try {
+                  fs.unlinkSync(tmp);
+                } catch {
+                  // Ignore cleanup error
+                }
+              }
+            }
+          }
+        }
+      } catch {
+        // Automatic fallback to Replicate SadTalker / Wav2Lip / overlay engine
+      }
+    }
+
     // Primary Narrator Animator: Replicate SadTalker (using REPLICATE_API_TOKEN) with Face ID Lock
     const replicateToken = process.env.REPLICATE_API_TOKEN?.trim();
-    if (replicateToken && params.narratorBuffer) {
+    if (!narratorAnimated && replicateToken && params.narratorBuffer) {
       try {
         // Fetch latest SadTalker model version dynamically at runtime
         let latestVersionId: string | null = null;
