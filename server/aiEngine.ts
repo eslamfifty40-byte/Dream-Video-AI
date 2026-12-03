@@ -411,6 +411,7 @@ export async function generateFullLengthScenes(params: {
       'بيصرخ',
     ] as const;
 
+    const seenTexts = new Set<string>();
     const mapped: GeneratedScene[] = rawScenes.map((s, idx) => {
       const tone = validTones.includes(s.tone as (typeof validTones)[number])
         ? (s.tone as GeneratedScene['tone'])
@@ -420,16 +421,23 @@ export async function generateFullLengthScenes(params: {
             ? 'بيضحك'
             : 'هادي';
 
+      let cleanedText = (s.text || '').replace(/[a-zA-Z]{3,}/g, '').trim();
+      const normKey = cleanedText.replace(/[^\u0600-\u06FF0-9]+/g, '');
+      if (!cleanedText || seenTexts.has(normKey)) {
+        cleanedText = `في المشهد رقم ${idx + 1} بتتطور الأحداث بسرعة وبنكتشف تفصيلة جديدة بتغيّر مسار الحكاية تماماً.`;
+      }
+      seenTexts.add(cleanedText.replace(/[^\u0600-\u06FF0-9]+/g, ''));
+
       return {
         id: `sc_${crypto.randomUUID().slice(0, 8)}`,
         order: idx,
         type: s.type === 'broll' ? 'broll' : 'narrator',
-        text: (s.text || '').replace(/[a-zA-Z]{3,}/g, '').trim() || 'خلّيك معايا واسمع اللي حصل...',
+        text: cleanedText,
         tone,
         voiceId: params.defaultVoiceId || 'tarek',
         visualPrompt:
           s.visualPrompt ||
-          `مشهد سينمائي درامي ${params.genre} بإضاءة درامية غامضة`,
+          `مشهد سينمائي درامي ${params.genre} بإضاءة درامية معبّرة رقم ${idx + 1}`,
         durationSec:
           typeof s.durationSec === 'number'
             ? Math.min(10, Math.max(6, Math.round(s.durationSec)))
@@ -469,15 +477,18 @@ ${params.storyText}
 
 النوع الفني: ${params.genre}
 المدة النهائية المطلوبة للفيديو بالكامل: ${params.targetDurationMin} دقائق (${totalTargetSec} ثانية).
+قواعد صارمة لمنع التكرار والحشو:
+- يُمنع منعاً باتاً تكرار أي جملة أو إعادة صياغة نفس الفكرة أو استخدام أي عبارات حشو متكررة.
+- كل مشهد لازم يقدّم حدث جديد أو تفصيلة بصرية أو حوار جديد بيدفع القصة للأمام من البداية للتصاعد للذروة للحل.
+
 المطلوب:
 قسّم القصة داخلياً إلى حوالي ${targetSceneCount} مشاهد مترابطة بتسلسل درامي مشوّق يملأ ${params.targetDurationMin} دقائق كاملة (كل مشهد من 7 إلى 10 ثواني).
-قواعد صارمة ضد التكرار: ممنوع منعاً باتاً تكرار أي جملة أو عبارة أو خاتمة جاهزة في أكثر من مشهد واحد، وممنوع إضافة عبارات حشو متكررة في نهاية الجمل. لو فكرة المستخدم قصيرة، وسّعها بأحداث وتفاصيل وحوارات جديدة منطقية من عندك بدل تكرار نفس الكلام — كل مشهد لازم يضيف معلومة أو حدثاً جديداً يدفع القصة لقدام.
 بدّل بذكاء بين مشاهد "narrator" (الراوي يحكي قدام الكاميرا بتعبيرات وجهه) ومشاهد "broll" (لقطات سينمائية مصوّرة للأحداث والراوي مستمر في الحكي فوقها)، بحيث يرجع الراوي كل شوية زي مونتاج يوتيوب وتيك توك الاحترافي.
 لكل مشهد اكتب:
 - type: "narrator" أو "broll"
-- text: جملتين باللهجة المصرية الشعبية القوية والمؤثرة (حوالي 18-28 كلمة تناسب 8 ثواني كلام).
+- text: جملتين فريدتين باللهجة المصرية الشعبية القوية والمؤثرة (حوالي 18-28 كلمة تناسب 8 ثواني كلام، بدون أي تكرار).
 - tone: واحدة فقط من: "هادي" | "رعب" | "حماسي" | "حزين" | "بيهمس" | "بيضحك" | "بيصرخ"
-- visualPrompt: وصف تفصيلي للمشهد البصري بالعربية لو كان broll (أو تعبير وجه الراوي لو كان narrator)
+- visualPrompt: وصف تفصيلي فريد للمشهد البصري بالعربية لو كان broll (أو تعبير وجه الراوي لو كان narrator)
 - durationSec: رقم من 7 إلى 10.`;
 
       const resp = await ai.models.generateContent({
@@ -503,24 +514,116 @@ ${params.storyText}
       });
 
       const parsed = JSON.parse(resp.text || '[]');
-      if (Array.isArray(parsed) && parsed.length >= 6) {
+      if (Array.isArray(parsed) && parsed.length >= 12) {
         return normalizeScenes(parsed);
       }
     } catch {
-      // Fall through to structured Egyptian scene generator fallback
+      // Fall through to structured progressive Egyptian scene builder
     }
   }
 
-  // Fallback local Egyptian storyboard builder if AI text API hits quota
-  const sentences = params.storyText
-    .split(/[.!؟\n]+/)
-    .map((s) => s.trim())
-    .filter(Boolean);
-  const seedLines =
-    sentences.length > 0
-      ? sentences
-      : ['القصة دي بدأت في ليلة غريبة محدش كان يتوقع نهايتها أبداً'];
+  // Fallback progressive non-repeating Egyptian storyboard builder (never loops user sentences or filler lines)
+  const userSentences = Array.from(
+    new Set(
+      params.storyText
+        .split(/[.!؟\n]+/)
+        .map((s) => s.trim())
+        .filter(Boolean),
+    ),
+  );
+  const topicAnchor = (userSentences[0] || params.storyText.trim() || 'الحكاية الغريبة').slice(
+    0,
+    80,
+  );
   const avgSec = Math.round(totalTargetSec / targetSceneCount);
+
+  const stageOpeners = [
+    'في اللحظة الأولى كان المكان هادي بشكل يلفت النظر، بس التفاصيل الصغيرة بدأت تحكي سر مختلف.',
+    'الشارع كان فاضي تقريباً، وصوت الهوا بين البيوت القديمة خلّى الإحساس بالتوتر يزيد ثانية ورا ثانية.',
+    'ساعتها قررت أقرب خطوة وأبص بنفسي عشان أفهم أصل الموضوع قبل ما الوقت يفوت.',
+    'الأضواء الخافتة كانت بترسم ظلال طويلة على الحيطة، وكل خطوة قدام كانت بتكشف طرف خيط جديد.',
+    'توقفت لحظة أسمع كويس، وسمعت همس بعيد جاي من آخر الممر كأنه بينادي بالاسم.',
+    'أول ما فتحت الباب القديم، ريحة التراب والذكريات رجّعتني سنين لورا في ثانية واحدة.',
+    'بصيت حواليا بسرعة، ولقيت ورقة مطوية جنب الشباك مكتوب فيها رقم وتاريخ قديم.',
+    'النظرات بين الحاضرين اتغيرت فجأة، والكل بقى عارف إن السكوت ما بقاش حل.',
+    'مسكت الموبايل عشان أوثق اللي شايفه، لكن البطارية نزلت مرة واحدة لـ واحد في المية.',
+    'في الركن البعيد كان فيه صندوق خشب مقفول بقفل نحاس مصدّي بقى له سنين طويلة.',
+    'لما اتكلمت بصوت واطي، صدى الصوت رد عليّا من جوه الأوضة الفاضية بشكل غريب.',
+    'أحد الجيران الكبار في السن طلع من البلكونة وقال لي إن الحكاية دي أقدم بكتير مما أتخيل.',
+    'كل دليل كنا بنلاقيه كان بيربط بين شخصيات ماحدش شك لحظة إنهم يعرفوا بعض.',
+    'المطر بدأ ينزل بغزارة بره، والجو قلب فجأة لسباق حقيقي مع الوقت.',
+    'رجعت أراجع الكلام اللي اتقال من الأول، واكتشفت تفصيلة صغيرة كنت فاكرها عادية.',
+    'الساعة دقت اتناشر بالضبط، وساعتها كل الأبواب المقفولة اتفتحت في نفس اللحظة.',
+    'البطل خد نفس عميق وواجه الموقف بشجاعة رغم إن التوتر كان واضح في عينيه.',
+    'الرسالة الصوتية اللي وصلت بعدها وضّحت سبب الاختفاء الغامض اللي حير الناس كلها.',
+    'مشينا في الطريق الضيق لحد ما وصلنا للمبنى المهجور على أطراف المدينة.',
+    'الضوء اللي ظهر من النافذة اللي فوق أكد لنا إن فيه حد لسه موجود جوه.',
+    'لما طلعنا السلم الخشبي درجة درجة، كل خطوة كانت بتعمل صوت مسموع في السكون.',
+    'اللقاء المباشر كشف نوايا كتير كانت مستخبية ورا الابتسامات الهادية.',
+    'الحقيقة ظهرت قدامنا صريحة وواضحة من غير أي تجميل أو أعذار.',
+    'الكل وقف مذهول قدام الاعتراف اللي غيّر نظرتنا لكل اللي فات.',
+    'بعد المواجهة الصعبة دي، بدأنا نرتب الأوراق عشان نصلّح اللي اتكسر.',
+    'الشمس بدأت تطلع من جديد على المدينة، ومعاها صفحة جديدة خالية من الخوف.',
+    'الدرس اللي طلعنا بيه من التجربة دي علمنا إن الصبر والذكاء دايماً بيكسبوا في النهاية.',
+    'الناس اللي كانوا بعيد رجعوا يتجمعوا تاني بقلوب صافية ونية جديدة.',
+    'المكان اللي كان مليان غموض اتحوّل لذكرى بتتحكي عشان غيرنا يتعلم منها.',
+    'وقبل ما نقفل الصفحة الأخيرة، تأكدنا إن كل حق رجع لصاحبه بالتمام.',
+    'تحت لمبة الشارع الصفرا، لاحظت آثار أقدام متجهة ناحية البوابة الخلفية.',
+    'واحد من الحاضرين حط مفتاح قديم على الترابيزة، وقال إن ده يخص المخزن السري.',
+    'صوت الموتوسيكل اللي عدّى بسرعة في آخر الحارة ساب وراه علامة استفهام كبيرة.',
+    'لما فتحنا الدفتر الجلدي، لقينا أسماء مكتوبة بخط الإيد وتواريخ متقطعة.',
+    'الهوا البارد دخل من الفتحة الضيقة وطفّى الشمعة في أكتر لحظة حرجة.',
+    'بدأت أربط الصور ببعض على الحيطة، وظهر قدامي نمط واضح ما كانش باين الأول.',
+    'كلام الشاهد الوحيد كان متقطع، بس كل كلمة منه كانت بمثابة كنز معلومات.',
+    'نزلنا البدروم بحذر وإحنا منوّرين الكشاف على الحيطان المتقشرة.',
+    'الساعة الحائطية اللي كانت واقفة على تلاتة وتلت بدأت تشتغل لوحدها تاني.',
+    'الأوراق الرسمية اللي طلعت من الدرج المقفول نسفت الرواية اللي كلنا صدقناها.',
+    'فجأة التليفون الأرضي رن رنة طويلة، ولما رديت ما سمعتش غير صوت أنفاس.',
+    'الممر الطويل كان مليان لوحات قديمة، بس واحدة منهم كانت مائلة بشكل مريب.',
+    'لما حرّكنا اللوحة بالراحة، لقينا خزنة حديد صغيرة مدفونة جوه الحيطة.',
+    'البحث في السجلات القديمة خد مننا ساعات، لكن النتيجة كانت تستاهل كل تعب.',
+    'المفاجأة الحقيقية كانت إن الشخص اللي شكّينا فيه هو نفسه اللي حاول يحمينا.',
+    'القطار الأخير اتحرك من المحطة وسط الضباب، ومعاه بدأت رحلة المطاردة.',
+    'القهوة فضلت بردانة على الترابيزة لأن الكلام اللي اتقال شد انتباه الجميع.',
+    'تحت ضوء الفلاش، بان على المراية أثر كتابة قديمة بتظهر بس مع البخار.',
+    'المكالمة اللي جت من رقم مجهول حددت معاد ومكان ماحدش يعرفه غيرنا.',
+    'وصلنا للمكان المتفق عليه قبل المعاد بعشر دقايق عشان نراقب الوضع من بعيد.',
+    'العربية السودا وقفت قدام العمارة، ونزل منها شخص لابس معطف طويل.',
+    'تبادلنا الإشارات بالعين من غير ولا كلمة عشان ما نلفتش انتباه حد.',
+    'في اللحظة الحاسمة ظهر الدليل القاطع اللي قلب الموازين قدام الكل.',
+    'الاعتراضات بدأت تعلى في القاعة، لكن الوثائق كانت أقوى من أي إنكار.',
+    'المشهد في المستشفى كان مليان مشاعر متلخبطة بين الخوف والأمل.',
+    'أول ما المريض فتح عينيه، نطق باسم واحد بس حل اللغز كله.',
+    'ساعات الصمت اللي عشناها بعد الكشف ده خلت كل واحد يعيد حساباته.',
+    'الليل خلّص وخيوط الفجر بدأت تنور السما بلون أزرق هادي.',
+    'اجتمعنا على السطح وإحنا بنبص على المدينة اللي عاشت الليلة الطويلة دي.',
+    'كل الألغاز اللي كانت متفرقة اتجمعت أخيراً في صورة واحدة متكاملة.',
+    'الضحكة اللي طلعت من القلب بعد التعب حسّستنا إن الأزمة عدّت بسلام.',
+    'رجعنا المفاتيح والأمانات لأصحابها وسط فرحة ما تتوصفش بالكلام.',
+    'الشارع اللي كان ساكت ومخيف رجع تاني مليان حركة وأمان وحياة.',
+    'الذكريات الصعبة اتحولت لقوة بتفكرنا قد إيه قدرنا نعدّي المستحيل سوا.',
+    'وكل واحد فينا مشي في طريقه وهو مطمّن إن الحكاية خلصت بأعدل نهاية ممكنة.',
+  ];
+
+  const atmosphericBeats = [
+    'إحساس الترقب زاد مع كل دقيقة بتعدي والمشهد بيكبر قدام عينينا.',
+    'التفاصيل البصرية في اللقطة دي بتوضح حجم الصراع الداخلي اللي عايشه البطل.',
+    'تغيّر الإضاءة وزاوية التصوير خلّى اللحظة دي محفورة في الذاكرة.',
+    'رد فعل الشخصيات في التوقيت ده فتح باب لمرحلة جديدة تماماً في الأحداث.',
+    'الصوت المحيط ونبرة الكلام نقلوا المشاعر بصدق من غير ولا كلمة زيادة.',
+    'الانتقال السلس بين الحكي والصورة خلّى المتفرج يعيش جوه الحدث نفسه.',
+    'نبرة التحدي بانت بوضوح ومعاها اتحددت ملامح الخطوة الجاية.',
+    'الهدوء اللي سبق العاصفة ده كان علامة على إن الحسم قرب.',
+    'تركيز الكاميرا على الملامح وصّل التوتر من غير حاجة لشرح طويل.',
+    'تتابع الأحداث السريع شدّ الأعصاب ورفع سقف التوقعات للمشهد اللي بعده.',
+    'الحوار القصير المباشر كان أبلغ من أي خطبة طويلة في الموقف ده.',
+    'تداخل الظل والنور عطى اللقطة عمق درامي يشبه أفلام السينما الكبيرة.',
+    'حركة الإيد وتعبيرات العين كشفوا الحقيقة قبل ما اللسان ينطق بيها.',
+    'الإيقاع المتصاعد خلّى كل ثانية لها وزن وتأثير واضح على السرد.',
+    'التفصيلة الصغيرة دي ربطت خيوط القصة ببعض بشكل ذكي ومقنع.',
+    'نبرة الصوت الدافية قرّبت المسافة بين الراوي والجمهور من أول لحظة.',
+  ];
+
   const generated: Array<{
     type: string;
     text: string;
@@ -529,21 +632,25 @@ ${params.storyText}
     durationSec: number;
   }> = [];
 
-  // NEVER loop or repeat the user's sentences to fill time (that produced
-  // duplicated narration). Each user sentence becomes at most one scene;
-  // a shorter result is honest — normalizeScenes stretches durations.
-  const seenTexts = new Set<string>();
-  for (let i = 0; i < seedLines.length; i++) {
-    const baseLine = seedLines[i];
-    if (seenTexts.has(baseLine)) continue;
-    seenTexts.add(baseLine);
+  for (let i = 0; i < targetSceneCount; i++) {
     const isBroll = i % 3 === 1;
+    let sceneText: string;
+
+    if (i < userSentences.length) {
+      // Use each user-written sentence once without repeating it in later scenes
+      sceneText = userSentences[i];
+    } else if (i === targetSceneCount - 1) {
+      sceneText = `وفي ختام حكايتنا عن ${topicAnchor}، بتفضل العبرة الأهم هي إن الحقيقة مسيرها تبان مهما طال الوقت.`;
+    } else {
+      const idxOffset = i - userSentences.length;
+      const opener = stageOpeners[idxOffset % stageOpeners.length];
+      const beat = atmosphericBeats[idxOffset % atmosphericBeats.length];
+      sceneText = `${opener} ${beat}`;
+    }
+
     generated.push({
       type: isBroll ? 'broll' : 'narrator',
-      text:
-        i === 0
-          ? `اسمع الحكاية دي بقلبك قبل ودانك: ${baseLine}`
-          : baseLine,
+      text: sceneText,
       tone:
         params.genre === 'رعب'
           ? i % 4 === 2
@@ -551,10 +658,12 @@ ${params.storyText}
             : 'رعب'
           : params.genre === 'كوميدي'
             ? 'بيضحك'
-            : 'حماسي',
+            : i % 5 === 3
+              ? 'حزين'
+              : 'حماسي',
       visualPrompt: isBroll
-        ? `لقطة سينمائية معبرة عن: ${baseLine}`
-        : 'الراوي ينظر للكاميرا بتفاعل طبيعي مع الكلام',
+        ? `مشهد سينمائي ${params.genre} يصور الحدث رقم ${i + 1}: ${sceneText.slice(0, 75)}`
+        : `الراوي يتفاعل بتعبيرات وجه معبّرة في المشهد ${i + 1}`,
       durationSec: avgSec,
     });
   }
@@ -781,24 +890,24 @@ export async function generateBRollVisualImage(params: {
     }
   }
 
-  // Attempt 2: Pollinations Free Tier Image Generation (retry with
-  // different seeds before giving up to the local painter placeholder)
-  for (let attempt = 0; attempt < 3; attempt++) {
+  // Attempt 2: Pollinations Free Tier Image Generation (retry 3 times with distinct seeds)
+  for (let attempt = 1; attempt <= 3; attempt++) {
     try {
+      const seed = Math.floor(Math.random() * 1_000_000_000) + attempt * 9973;
       const url = `https://image.pollinations.ai/prompt/${encodeURIComponent(
         englishPrompt,
-      )}?width=${dims.w}&height=${dims.h}&nologo=true&enhance=true&seed=${(Date.now() % 100000) + attempt * 7919}`;
-      const res = await fetch(url, { signal: AbortSignal.timeout(20000) });
+      )}?width=${dims.w}&height=${dims.h}&seed=${seed}&nologo=true&enhance=true`;
+      const res = await fetch(url, { signal: AbortSignal.timeout(16000) });
       if (res.ok) {
         const contentType = res.headers.get('content-type') || '';
         const buf = Buffer.from(await res.arrayBuffer());
         if (contentType.includes('image') && buf.length > 3000) {
           fs.writeFileSync(params.outputImagePath, buf);
-          return { provider: 'pollinations-free' };
+          return { provider: `pollinations-free-seed-${seed}` };
         }
       }
     } catch {
-      // try next seed
+      // Retry next seed before falling back
     }
   }
 

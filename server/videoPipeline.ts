@@ -332,109 +332,155 @@ async function renderSingleSceneClip(params: {
 
   // 2) Render video visual segment
   if (params.scene.type === 'narrator' && params.narratorPortraitPath && params.overlays) {
-    // First choice: REAL talking-head animation via Replicate SadTalker
-    // (moves the head, eyes and lips with the speech). Uses the owner's
-    // REPLICATE_API_TOKEN when configured; any failure falls through to
-    // the Wav2Lip endpoint and then to the built-in overlay engine.
-    let animatorSucceeded = false;
+    let narratorAnimated = false;
+
+    // Primary Narrator Animator: Replicate SadTalker (using REPLICATE_API_TOKEN) with Face ID Lock
     const replicateToken = process.env.REPLICATE_API_TOKEN?.trim();
     if (replicateToken && params.narratorBuffer) {
       try {
-        const authHeaders = {
-          Authorization: `Bearer ${replicateToken}`,
-          'Content-Type': 'application/json',
-        };
-        const versionsRes = await fetch(
-          'https://api.replicate.com/v1/models/cjwbw/sadtalker/versions',
-          { headers: authHeaders, signal: AbortSignal.timeout(15000) },
-        );
-        if (versionsRes.ok) {
-          const versions = (await versionsRes.json()) as {
-            results?: Array<{ id: string }>;
-          };
-          const version = versions.results?.[0]?.id;
-          if (version) {
-            const imgMime = params.narratorBuffer
-              .subarray(0, 3)
-              .equals(Buffer.from([0xff, 0xd8, 0xff]))
-              ? 'image/jpeg'
-              : 'image/png';
-            const createRes = await fetch(
-              'https://api.replicate.com/v1/predictions',
+        // Fetch latest SadTalker model version dynamically at runtime
+        let latestVersionId: string | null = null;
+        for (const modelSlug of ['cjwbw/sadtalker', 'lucataco/sadtalker']) {
+          try {
+            const modelRes = await fetch(
+              `https://api.replicate.com/v1/models/${modelSlug}`,
               {
-                method: 'POST',
-                headers: { ...authHeaders, Prefer: 'wait=55' },
-                body: JSON.stringify({
-                  version,
-                  input: {
-                    source_image: `data:${imgMime};base64,${params.narratorBuffer.toString('base64')}`,
-                    driven_audio: `data:audio/wav;base64,${fs.readFileSync(speechWavPath).toString('base64')}`,
-                    still_mode: false,
-                    use_enhancer: false,
-                    expression_scale: 1.1,
-                  },
-                }),
-                signal: AbortSignal.timeout(70000),
+                headers: { Authorization: `Bearer ${replicateToken}` },
+                signal: AbortSignal.timeout(10000),
               },
             );
-            if (createRes.ok) {
-              let prediction = (await createRes.json()) as {
-                status: string;
-                output?: string | string[];
-                urls?: { get?: string };
+            if (modelRes.ok) {
+              const modelJson = (await modelRes.json()) as {
+                latest_version?: { id?: string };
               };
-              const deadline = Date.now() + 115000;
-              while (
-                (prediction.status === 'starting' ||
-                  prediction.status === 'processing') &&
-                prediction.urls?.get &&
-                Date.now() < deadline
-              ) {
-                await new Promise((r) => setTimeout(r, 5000));
-                const pollRes = await fetch(prediction.urls.get, {
-                  headers: authHeaders,
-                  signal: AbortSignal.timeout(15000),
-                });
-                if (!pollRes.ok) break;
-                prediction = await pollRes.json();
+              if (modelJson.latest_version?.id) {
+                latestVersionId = modelJson.latest_version.id;
+                break;
               }
-              const outputUrl = Array.isArray(prediction.output)
-                ? prediction.output[0]
-                : prediction.output;
-              if (prediction.status === 'succeeded' && outputUrl) {
-                const videoRes = await fetch(outputUrl, {
-                  signal: AbortSignal.timeout(30000),
-                });
-                if (videoRes.ok) {
-                  const videoBuf = Buffer.from(await videoRes.arrayBuffer());
-                  const candidatePath = `${sceneMp4Path}.st.mp4`;
-                  fs.writeFileSync(candidatePath, videoBuf);
-                  const framePath = `${sceneMp4Path}.stframe.jpg`;
+            }
+          } catch {
+            // Try next model slug
+          }
+        }
+
+        if (latestVersionId) {
+          const sourceImageDataUri = `data:image/png;base64,${params.narratorBuffer.toString('base64')}`;
+          const drivenAudioDataUri = `data:audio/wav;base64,${fs.readFileSync(speechWavPath).toString('base64')}`;
+
+          const createPredRes = await fetch('https://api.replicate.com/v1/predictions', {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${replicateToken}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              version: latestVersionId,
+              input: {
+                source_image: sourceImageDataUri,
+                driven_audio: drivenAudioDataUri,
+                preprocess: 'crop',
+                still: false,
+                use_enhancer: true,
+              },
+            }),
+            signal: AbortSignal.timeout(15000),
+          });
+
+          if (createPredRes.ok) {
+            let pred = (await createPredRes.json()) as {
+              id: string;
+              status: string;
+              output?: string | string[];
+              urls?: { get?: string };
+            };
+            const pollUrl =
+              pred.urls?.get || `https://api.replicate.com/v1/predictions/${pred.id}`;
+            const deadline = Date.now() + 75_000;
+
+            while (
+              Date.now() < deadline &&
+              pred.status !== 'succeeded' &&
+              pred.status !== 'failed' &&
+              pred.status !== 'canceled'
+            ) {
+              await new Promise((r) => setTimeout(r, 2500));
+              const pollRes = await fetch(pollUrl, {
+                headers: { Authorization: `Bearer ${replicateToken}` },
+                signal: AbortSignal.timeout(10000),
+              });
+              if (!pollRes.ok) break;
+              pred = (await pollRes.json()) as typeof pred;
+            }
+
+            const outputUrl = Array.isArray(pred.output) ? pred.output[0] : pred.output;
+            if (pred.status === 'succeeded' && typeof outputUrl === 'string') {
+              const videoRes = await fetch(outputUrl, {
+                signal: AbortSignal.timeout(25000),
+              });
+              if (videoRes.ok) {
+                const rawSadTalkerPath = `${sceneMp4Path}.sadtalker.mp4`;
+                const normalizedCandPath = `${sceneMp4Path}.cand.mp4`;
+                const framePath = `${sceneMp4Path}.frame.jpg`;
+                try {
+                  fs.writeFileSync(
+                    rawSadTalkerPath,
+                    Buffer.from(await videoRes.arrayBuffer()),
+                  );
+
+                  // Normalize dimensions/fps/audio for seamless concat
                   await execFileAsync('ffmpeg', [
-                    '-y', '-i', candidatePath, '-vframes', '1', framePath,
+                    '-y',
+                    '-i',
+                    rawSadTalkerPath,
+                    '-i',
+                    speechWavPath,
+                    '-vf',
+                    `scale=${params.dims.w}:${params.dims.h}:force_original_aspect_ratio=increase,crop=${params.dims.w}:${params.dims.h},fps=25,format=yuv420p`,
+                    '-map',
+                    '0:v',
+                    '-map',
+                    '1:a',
+                    '-c:v',
+                    'libx264',
+                    '-preset',
+                    'veryfast',
+                    '-crf',
+                    '23',
+                    '-c:a',
+                    'aac',
+                    '-b:a',
+                    '128k',
+                    '-shortest',
+                    normalizedCandPath,
+                  ]);
+
+                  await execFileAsync('ffmpeg', [
+                    '-y',
+                    '-i',
+                    normalizedCandPath,
+                    '-vframes',
+                    '1',
+                    framePath,
                   ]);
                   if (fs.existsSync(framePath)) {
                     const check = await verifyFaceIdentityConsistency(
                       params.narratorBuffer,
                       fs.readFileSync(framePath),
                     );
-                    fs.unlinkSync(framePath);
                     if (check.matched) {
-                      // Normalize SadTalker output to the scene slot:
-                      // exact dims/fps/duration + the scene speech track.
-                      await execFileAsync('ffmpeg', [
-                        '-y', '-i', candidatePath, '-i', speechWavPath,
-                        '-map', '0:v:0', '-map', '1:a:0',
-                        '-vf', `scale=${params.dims.w}:${params.dims.h}:force_original_aspect_ratio=increase,crop=${params.dims.w}:${params.dims.h},fps=25,setsar=1`,
-                        '-t', targetDur.toFixed(2),
-                        '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
-                        '-c:a', 'aac', '-shortest', sceneMp4Path,
-                      ]);
-                      fs.unlinkSync(candidatePath);
-                      usedProvider += '+sadtalker-face-verified';
-                      animatorSucceeded = true;
-                    } else {
-                      fs.unlinkSync(candidatePath);
+                      fs.renameSync(normalizedCandPath, sceneMp4Path);
+                      usedProvider += '+replicate-sadtalker-face-verified';
+                      narratorAnimated = true;
+                    }
+                  }
+                } finally {
+                  for (const tmp of [rawSadTalkerPath, normalizedCandPath, framePath]) {
+                    if (fs.existsSync(tmp)) {
+                      try {
+                        fs.unlinkSync(tmp);
+                      } catch {
+                        // Ignore cleanup error
+                      }
                     }
                   }
                 }
@@ -443,14 +489,13 @@ async function renderSingleSceneClip(params: {
           }
         }
       } catch {
-        // Fall through to Wav2Lip / built-in overlay engine
+        // Automatic fallback to Wav2Lip / built-in overlay animator
       }
     }
 
-    // Optional external free-tier Wav2Lip API with strict Face ID Lock verification
+    // Secondary Fallback: Optional external free-tier Wav2Lip API with strict Face ID Lock verification
     const wav2lipUrl = process.env.WAV2LIP_API_URL?.trim();
-    let wav2lipSucceeded = false;
-    if (!animatorSucceeded && wav2lipUrl && params.narratorBuffer) {
+    if (!narratorAnimated && wav2lipUrl && params.narratorBuffer) {
       try {
         const form = new FormData();
         form.append(
@@ -483,7 +528,7 @@ async function renderSingleSceneClip(params: {
             if (check.matched) {
               fs.renameSync(candidatePath, sceneMp4Path);
               usedProvider += '+wav2lip-face-verified';
-              wav2lipSucceeded = true;
+              narratorAnimated = true;
             } else {
               // Face ID Lock rejected drift -> fall back automatically!
               fs.unlinkSync(candidatePath);
@@ -495,7 +540,7 @@ async function renderSingleSceneClip(params: {
       }
     }
 
-    if (!animatorSucceeded && !wav2lipSucceeded) {
+    if (!narratorAnimated) {
       const { midRanges, wideRanges } = extractSpeechMouthIntervals(speechWavPath);
       const midExpr = buildEnableExpr(midRanges);
       const wideExpr = buildEnableExpr(wideRanges);
