@@ -471,6 +471,7 @@ ${params.storyText}
 المدة النهائية المطلوبة للفيديو بالكامل: ${params.targetDurationMin} دقائق (${totalTargetSec} ثانية).
 المطلوب:
 قسّم القصة داخلياً إلى حوالي ${targetSceneCount} مشاهد مترابطة بتسلسل درامي مشوّق يملأ ${params.targetDurationMin} دقائق كاملة (كل مشهد من 7 إلى 10 ثواني).
+قواعد صارمة ضد التكرار: ممنوع منعاً باتاً تكرار أي جملة أو عبارة أو خاتمة جاهزة في أكثر من مشهد واحد، وممنوع إضافة عبارات حشو متكررة في نهاية الجمل. لو فكرة المستخدم قصيرة، وسّعها بأحداث وتفاصيل وحوارات جديدة منطقية من عندك بدل تكرار نفس الكلام — كل مشهد لازم يضيف معلومة أو حدثاً جديداً يدفع القصة لقدام.
 بدّل بذكاء بين مشاهد "narrator" (الراوي يحكي قدام الكاميرا بتعبيرات وجهه) ومشاهد "broll" (لقطات سينمائية مصوّرة للأحداث والراوي مستمر في الحكي فوقها)، بحيث يرجع الراوي كل شوية زي مونتاج يوتيوب وتيك توك الاحترافي.
 لكل مشهد اكتب:
 - type: "narrator" أو "broll"
@@ -502,7 +503,7 @@ ${params.storyText}
       });
 
       const parsed = JSON.parse(resp.text || '[]');
-      if (Array.isArray(parsed) && parsed.length >= 12) {
+      if (Array.isArray(parsed) && parsed.length >= 6) {
         return normalizeScenes(parsed);
       }
     } catch {
@@ -528,17 +529,21 @@ ${params.storyText}
     durationSec: number;
   }> = [];
 
-  for (let i = 0; i < targetSceneCount; i++) {
-    const baseLine = seedLines[i % seedLines.length];
+  // NEVER loop or repeat the user's sentences to fill time (that produced
+  // duplicated narration). Each user sentence becomes at most one scene;
+  // a shorter result is honest — normalizeScenes stretches durations.
+  const seenTexts = new Set<string>();
+  for (let i = 0; i < seedLines.length; i++) {
+    const baseLine = seedLines[i];
+    if (seenTexts.has(baseLine)) continue;
+    seenTexts.add(baseLine);
     const isBroll = i % 3 === 1;
     generated.push({
       type: isBroll ? 'broll' : 'narrator',
       text:
         i === 0
           ? `اسمع الحكاية دي بقلبك قبل ودانك: ${baseLine}`
-          : i === targetSceneCount - 1
-            ? `وفي الآخر اكتشفنا الحقيقة كلها: ${baseLine}`
-            : `${baseLine}.. والمفاجأة اللي جاية ما كانتش على البال خالص.`,
+          : baseLine,
       tone:
         params.genre === 'رعب'
           ? i % 4 === 2
@@ -776,22 +781,25 @@ export async function generateBRollVisualImage(params: {
     }
   }
 
-  // Attempt 2: Pollinations Free Tier Image Generation
-  try {
-    const url = `https://image.pollinations.ai/prompt/${encodeURIComponent(
-      englishPrompt,
-    )}?width=${dims.w}&height=${dims.h}&nologo=true&enhance=true`;
-    const res = await fetch(url, { signal: AbortSignal.timeout(14000) });
-    if (res.ok) {
-      const contentType = res.headers.get('content-type') || '';
-      const buf = Buffer.from(await res.arrayBuffer());
-      if (contentType.includes('image') && buf.length > 3000) {
-        fs.writeFileSync(params.outputImagePath, buf);
-        return { provider: 'pollinations-free' };
+  // Attempt 2: Pollinations Free Tier Image Generation (retry with
+  // different seeds before giving up to the local painter placeholder)
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const url = `https://image.pollinations.ai/prompt/${encodeURIComponent(
+        englishPrompt,
+      )}?width=${dims.w}&height=${dims.h}&nologo=true&enhance=true&seed=${(Date.now() % 100000) + attempt * 7919}`;
+      const res = await fetch(url, { signal: AbortSignal.timeout(20000) });
+      if (res.ok) {
+        const contentType = res.headers.get('content-type') || '';
+        const buf = Buffer.from(await res.arrayBuffer());
+        if (contentType.includes('image') && buf.length > 3000) {
+          fs.writeFileSync(params.outputImagePath, buf);
+          return { provider: 'pollinations-free' };
+        }
       }
+    } catch {
+      // try next seed
     }
-  } catch {
-    // Fallback to atmospheric procedural SVG->PNG cinematic scene painter
   }
 
   // Attempt 3: Guaranteed Local Atmospheric Cinematic Visual Generator (SVG -> PNG via FFmpeg)

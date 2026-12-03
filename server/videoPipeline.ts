@@ -332,10 +332,125 @@ async function renderSingleSceneClip(params: {
 
   // 2) Render video visual segment
   if (params.scene.type === 'narrator' && params.narratorPortraitPath && params.overlays) {
+    // First choice: REAL talking-head animation via Replicate SadTalker
+    // (moves the head, eyes and lips with the speech). Uses the owner's
+    // REPLICATE_API_TOKEN when configured; any failure falls through to
+    // the Wav2Lip endpoint and then to the built-in overlay engine.
+    let animatorSucceeded = false;
+    const replicateToken = process.env.REPLICATE_API_TOKEN?.trim();
+    if (replicateToken && params.narratorBuffer) {
+      try {
+        const authHeaders = {
+          Authorization: `Bearer ${replicateToken}`,
+          'Content-Type': 'application/json',
+        };
+        const versionsRes = await fetch(
+          'https://api.replicate.com/v1/models/cjwbw/sadtalker/versions',
+          { headers: authHeaders, signal: AbortSignal.timeout(15000) },
+        );
+        if (versionsRes.ok) {
+          const versions = (await versionsRes.json()) as {
+            results?: Array<{ id: string }>;
+          };
+          const version = versions.results?.[0]?.id;
+          if (version) {
+            const imgMime = params.narratorBuffer
+              .subarray(0, 3)
+              .equals(Buffer.from([0xff, 0xd8, 0xff]))
+              ? 'image/jpeg'
+              : 'image/png';
+            const createRes = await fetch(
+              'https://api.replicate.com/v1/predictions',
+              {
+                method: 'POST',
+                headers: { ...authHeaders, Prefer: 'wait=55' },
+                body: JSON.stringify({
+                  version,
+                  input: {
+                    source_image: `data:${imgMime};base64,${params.narratorBuffer.toString('base64')}`,
+                    driven_audio: `data:audio/wav;base64,${fs.readFileSync(speechWavPath).toString('base64')}`,
+                    still_mode: false,
+                    use_enhancer: false,
+                    expression_scale: 1.1,
+                  },
+                }),
+                signal: AbortSignal.timeout(70000),
+              },
+            );
+            if (createRes.ok) {
+              let prediction = (await createRes.json()) as {
+                status: string;
+                output?: string | string[];
+                urls?: { get?: string };
+              };
+              const deadline = Date.now() + 115000;
+              while (
+                (prediction.status === 'starting' ||
+                  prediction.status === 'processing') &&
+                prediction.urls?.get &&
+                Date.now() < deadline
+              ) {
+                await new Promise((r) => setTimeout(r, 5000));
+                const pollRes = await fetch(prediction.urls.get, {
+                  headers: authHeaders,
+                  signal: AbortSignal.timeout(15000),
+                });
+                if (!pollRes.ok) break;
+                prediction = await pollRes.json();
+              }
+              const outputUrl = Array.isArray(prediction.output)
+                ? prediction.output[0]
+                : prediction.output;
+              if (prediction.status === 'succeeded' && outputUrl) {
+                const videoRes = await fetch(outputUrl, {
+                  signal: AbortSignal.timeout(30000),
+                });
+                if (videoRes.ok) {
+                  const videoBuf = Buffer.from(await videoRes.arrayBuffer());
+                  const candidatePath = `${sceneMp4Path}.st.mp4`;
+                  fs.writeFileSync(candidatePath, videoBuf);
+                  const framePath = `${sceneMp4Path}.stframe.jpg`;
+                  await execFileAsync('ffmpeg', [
+                    '-y', '-i', candidatePath, '-vframes', '1', framePath,
+                  ]);
+                  if (fs.existsSync(framePath)) {
+                    const check = await verifyFaceIdentityConsistency(
+                      params.narratorBuffer,
+                      fs.readFileSync(framePath),
+                    );
+                    fs.unlinkSync(framePath);
+                    if (check.matched) {
+                      // Normalize SadTalker output to the scene slot:
+                      // exact dims/fps/duration + the scene speech track.
+                      await execFileAsync('ffmpeg', [
+                        '-y', '-i', candidatePath, '-i', speechWavPath,
+                        '-map', '0:v:0', '-map', '1:a:0',
+                        '-vf', `scale=${params.dims.w}:${params.dims.h}:force_original_aspect_ratio=increase,crop=${params.dims.w}:${params.dims.h},fps=25,setsar=1`,
+                        '-t', targetDur.toFixed(2),
+                        '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
+                        '-c:a', 'aac', '-shortest', sceneMp4Path,
+                      ]);
+                      fs.unlinkSync(candidatePath);
+                      usedProvider += '+sadtalker-face-verified';
+                      animatorSucceeded = true;
+                    } else {
+                      fs.unlinkSync(candidatePath);
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      } catch {
+        // Fall through to Wav2Lip / built-in overlay engine
+      }
+    }
+
     // Optional external free-tier Wav2Lip API with strict Face ID Lock verification
     const wav2lipUrl = process.env.WAV2LIP_API_URL?.trim();
     let wav2lipSucceeded = false;
-    if (wav2lipUrl && params.narratorBuffer) {
+    if (!animatorSucceeded && wav2lipUrl && params.narratorBuffer) {
       try {
         const form = new FormData();
         form.append(
@@ -380,7 +495,7 @@ async function renderSingleSceneClip(params: {
       }
     }
 
-    if (!wav2lipSucceeded) {
+    if (!animatorSucceeded && !wav2lipSucceeded) {
       const { midRanges, wideRanges } = extractSpeechMouthIntervals(speechWavPath);
       const midExpr = buildEnableExpr(midRanges);
       const wideExpr = buildEnableExpr(wideRanges);
