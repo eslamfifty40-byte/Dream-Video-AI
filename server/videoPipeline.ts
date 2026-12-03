@@ -482,11 +482,12 @@ async function generateMoodBackgroundMusic(
  * Two live, free Gradio Spaces are tried in order (both verified against
  * their published /config and API info on 2026-12-03):
  *  1) kevinwang676/SadTalker — classic SadTalker (head, eyes and lips move
- *     together), Gradio 3.37 queue protocol (/upload + /queue/join +
- *     /queue/data SSE). Under current HF hosting the root /queue/join can
- *     answer 404, so the join is dual-path: /queue/join first, then
- *     /gradio_api/queue/join, mirroring the winning prefix for the data
- *     stream and file downloads. Inputs: [source_image, driven_audio,
+ *     together), Gradio 3.37. The queue API (/queue/join) is gone on
+ *     current HF hosting (404 on both prefixes, probed 2026-12-03), so
+ *     after the /upload calls it uses the synchronous predict endpoint:
+ *     POST /api/predict/ {data, fn_index: 0} (with a one-time retry
+ *     against /run/predict on 404/405) and downloads data[0] via /file/.
+ *     Inputs: [source_image, driven_audio,
  *     preprocess 'crop', still_mode false, gfpgan false, batch_size 2,
  *     resolution 256, pose_style 0] -> [generated video].
  *     https://huggingface.co/spaces/kevinwang676/SadTalker
@@ -665,10 +666,7 @@ async function hfSadTalkerAnimate(params: {
     is_file: true,
     orig_name: orig,
   });
-  const sessionHash = crypto.randomBytes(8).toString('hex');
-  const joinBody = JSON.stringify({
-    fn_index: 0,
-    session_hash: sessionHash,
+  const predictBody = JSON.stringify({
     data: [
       fileRef(imgPath, 'narrator.png'),
       fileRef(audioPath, 'speech.wav'),
@@ -679,45 +677,45 @@ async function hfSadTalkerAnimate(params: {
       256,
       0,
     ],
+    fn_index: 0,
   });
-  // Dual-path join: under current HF hosting the root /queue/join can
-  // answer 404 for this Gradio 3 Space while /gradio_api/queue/join
-  // serves the same queue. Try root first, fall back on 404 only, and
-  // mirror the winning prefix for the data stream + file downloads.
-  const joinPaths = ['/queue/join', '/gradio_api/queue/join'] as const;
-  let joinPrefix: '' | '/gradio_api' | null = null;
-  for (const joinPath of joinPaths) {
-    const joinRes = await fetch(`${base}${joinPath}`, {
+  // Synchronous predict: the Gradio 3 queue API is GONE on current HF
+  // hosting — POST /queue/join answers 404 {"detail":"Not Found"} on
+  // both the root and /gradio_api prefixes (probed live 2026-12-03).
+  // The synchronous predict endpoints still exist: POST /api/predict/
+  // with {} answers 422 (pydantic wants the `data` field), and
+  // /run/predict behaves the same. CPU inference is slow, so the call
+  // gets the Space's whole remaining budget. On 404/405 from
+  // /api/predict/ retry once against /run/predict with the same body.
+  const predictPaths = ['/api/predict/', '/run/predict'] as const;
+  let predictJson: { data?: Array<unknown> } | null = null;
+  let usedPredictPath: string | null = null;
+  const predictStartedAt = Date.now();
+  for (const predictPath of predictPaths) {
+    const predictRes = await fetch(`${base}${predictPath}`, {
       method: 'POST',
       headers: {
         ...hfAuthHeaders(params.token),
         'Content-Type': 'application/json',
       },
-      body: joinBody,
-      signal: AbortSignal.timeout(Math.min(15000, remain())),
+      body: predictBody,
+      signal: AbortSignal.timeout(remain()),
     });
-    if (joinRes.ok) {
-      joinPrefix = joinPath === '/queue/join' ? '' : '/gradio_api';
-      console.log(`[animator] sadtalker join via ${joinPath}`);
+    if (predictRes.ok) {
+      predictJson = (await predictRes.json()) as { data?: Array<unknown> };
+      usedPredictPath = predictPath;
       break;
     }
+    const errBody = await predictRes.text().catch(() => '');
     logProviderError(
-      `hf sadtalker queue/join (${joinPath})`,
-      new Error(`HTTP ${joinRes.status}`),
+      `hf sadtalker predict (${predictPath})`,
+      new Error(`HTTP ${predictRes.status} body: ${errBody.slice(0, 300)}`),
     );
-    if (joinRes.status !== 404) return null;
+    if (predictRes.status !== 404 && predictRes.status !== 405) return null;
   }
-  if (joinPrefix === null) return null;
+  if (!predictJson || !usedPredictPath) return null;
 
-  const streamRes = await fetch(
-    `${base}${joinPrefix}/queue/data?session_hash=${sessionHash}`,
-    {
-      headers: hfAuthHeaders(params.token),
-      signal: AbortSignal.timeout(remain()),
-    },
-  );
-  const data = await hfReadQueueStream(streamRes, params.deadline, 'sadtalker');
-  const out = data?.[0] as
+  const out = predictJson.data?.[0] as
     | string
     | { name?: string; path?: string; url?: string }
     | undefined;
@@ -727,7 +725,7 @@ async function hfSadTalkerAnimate(params: {
     typeof out === 'object' && out.url
       ? out.url
       : outPath
-        ? `${base}${joinPrefix}/file/${outPath.replace(/^\//, '')}`
+        ? `${base}/file/${outPath.replace(/^\//, '')}`
         : null;
   if (!outUrl) return null;
   const videoRes = await fetch(outUrl, {
@@ -735,11 +733,19 @@ async function hfSadTalkerAnimate(params: {
     signal: AbortSignal.timeout(Math.min(30000, remain())),
   });
   if (!videoRes.ok) {
-    logProviderError('hf sadtalker result download', new Error(`HTTP ${videoRes.status}`));
+    const errBody = await videoRes.text().catch(() => '');
+    logProviderError(
+      'hf sadtalker result download',
+      new Error(`HTTP ${videoRes.status} body: ${errBody.slice(0, 300)}`),
+    );
     return null;
   }
   const buf = Buffer.from(await videoRes.arrayBuffer());
-  return buf.length > 10000 ? buf : null;
+  if (buf.length <= 10000) return null;
+  console.log(
+    `[animator] sadtalker predict via ${usedPredictPath} ok in ${Math.round((Date.now() - predictStartedAt) / 1000)}s`,
+  );
+  return buf;
 }
 
 async function hfEchoMimicAnimate(params: {
@@ -816,7 +822,11 @@ async function hfEchoMimicAnimate(params: {
     signal: AbortSignal.timeout(Math.min(15000, remain())),
   });
   if (!callRes.ok) {
-    logProviderError('hf echomimic call/v2/generate_video', new Error(`HTTP ${callRes.status}`));
+    const errBody = await callRes.text().catch(() => '');
+    logProviderError(
+      'hf echomimic call/v2/generate_video',
+      new Error(`HTTP ${callRes.status} body: ${errBody.slice(0, 300)}`),
+    );
     return null;
   }
   const callJson = (await callRes.json()) as { event_id?: string };
