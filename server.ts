@@ -804,10 +804,19 @@ app.post(
 
       const ext = req.file.mimetype.includes('png') ? 'png' : 'jpg';
       const encryptedPath = saveEncryptedUpload(ownerCodeId, req.file.buffer, ext);
-      const faceLock = await analyzeFaceLockProfile(
-        req.file.buffer,
-        req.file.mimetype,
-      );
+      // Face-lock analysis must never block saving the photo: if the AI
+      // analysis fails (model/quota/network), save the photo anyway and
+      // mark the face lock as pending so it can be retried at render time.
+      let faceLock: Awaited<ReturnType<typeof analyzeFaceLockProfile>> | null =
+        null;
+      try {
+        faceLock = await analyzeFaceLockProfile(
+          req.file.buffer,
+          req.file.mimetype,
+        );
+      } catch (analysisErr) {
+        console.error('Face-lock analysis failed, saving photo without it:', analysisErr);
+      }
 
       db.prepare(
         'UPDATE projects SET narrator_image_path = ?, face_lock_json = ?, updated_at = ? WHERE id = ? AND owner_code_id = ?',
