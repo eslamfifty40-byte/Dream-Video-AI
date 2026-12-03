@@ -75,7 +75,7 @@ jobs:
           cd android-app
           gradle assembleRelease --no-daemon
           cp app/build/outputs/apk/release/app-release.apk "$GITHUB_WORKSPACE/DreamVideoAI-v$(grep -oP "versionName\s+'\K[^']+" app/build.gradle).apk"
-          ls -la "$GITHUB_WORKSPACE/DreamVideoAI-v1.1.1.apk"
+          ls -la "$GITHUB_WORKSPACE"/DreamVideoAI-v*.apk
 
       - name: Verify APK badging and signature
         run: |
@@ -99,4 +99,4 @@ jobs:
           TAG="v$VER"
           gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "Dream Video AI $TAG" --notes "تطبيق Dream Video AI للأندرويد — حمّل ملف الـAPK وثبّته مباشرة."
           gh release upload "$TAG" "DreamVideoAI-v$VER.apk" --clobber
-          echo "Direct download: https://github.com/${{ github.repository }}/releases/download/$TAG/DreamVideoAI-v1.1.1.apk"
+          echo "Direct download: https://github.com/${{ github.repository }}/releases/download/$TAG/DreamVideoAI-v$VER.apk"
