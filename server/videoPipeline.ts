@@ -633,11 +633,29 @@ async function hfUploadFile(
  * Reads a Gradio SSE queue/call stream until completion / failure /
  * deadline. `label` (e.g. 'sadtalker') enables a progress line every
  * ~30s of queue wait so long free-Space queues stay visible in the log.
+ *
+ * Two wire dialects are understood:
+ *  - Gradio 5/6: `event: complete` / `event: error` lines ahead of
+ *    `data:` JSON (the completion data line may be the bare output
+ *    array itself).
+ *  - Gradio 4 (e.g. Wav2Lip-ZeroGPU on 4.29): DATA-ONLY JSON lines —
+ *    no `event:` field, and a line may even lack the `data:` prefix;
+ *    the JSON carries a `msg` discriminator: 'estimation' /
+ *    'process_starts' / 'process_generating' / 'heartbeat' are
+ *    keep-waiting, 'process_completed' carries {output:{data}}, and
+ *    'process_error' / 'queue_full' are terminal errors.
+ * A stream that ends with neither completion nor an explicit error is
+ * NEVER silent: it logs 'stream ended without completion', so a missed
+ * dialect can no longer masquerade as a quiet null. Callers that can
+ * recover by re-reading the stream (Gradio 4 queue/data) pass
+ * opts.onTerminalError to tell an explicit error apart from a silent
+ * ending.
  */
 async function hfReadQueueStream(
   res: Response,
   deadline: number,
   label?: string,
+  opts?: { onTerminalError?: () => void },
 ): Promise<Array<unknown> | null> {
   if (!res.ok || !res.body) return null;
   const reader = res.body.getReader();
@@ -665,7 +683,16 @@ async function hfReadQueueStream(
           lastEvent = trimmed.slice('event:'.length).trim();
           continue;
         }
-        if (!trimmed.startsWith('data:')) continue;
+        // Gradio 5/6 prefix their JSON with `data:`; Gradio 4
+        // queue/data sends DATA-ONLY JSON lines (a bare `{...}` line,
+        // no prefix at all). Accept both shapes.
+        let jsonText: string | null = null;
+        if (trimmed.startsWith('data:')) {
+          jsonText = trimmed.slice('data:'.length).trim();
+        } else if (trimmed.startsWith('{')) {
+          jsonText = trimmed;
+        }
+        if (jsonText === null) continue;
         let payload: {
           msg?: string;
           output?: { data?: Array<unknown> };
@@ -673,7 +700,7 @@ async function hfReadQueueStream(
         };
         let parsed: unknown;
         try {
-          parsed = JSON.parse(trimmed.slice('data:'.length).trim());
+          parsed = JSON.parse(jsonText);
         } catch {
           continue;
         }
@@ -684,13 +711,31 @@ async function hfReadQueueStream(
           continue;
         }
         payload = parsed as typeof payload;
+        // Gradio 4 dialect: terminal failures arrive as data-only JSON
+        // with msg 'process_error' / 'queue_full' (no `event:` line).
+        if (payload.msg === 'process_error' || payload.msg === 'queue_full') {
+          opts?.onTerminalError?.();
+          logProviderError(
+            `hf ${label || 'space'} queue stream`,
+            new Error(
+              `terminal msg ${payload.msg}: ${JSON.stringify(payload).slice(0, 300)}`,
+            ),
+          );
+          return null;
+        }
         if (payload.msg === 'process_failed' || lastEvent === 'error') {
+          opts?.onTerminalError?.();
           console.error(
             `[provider-error] hf space queue: process failed (${payload.msg || lastEvent})`,
           );
           return null;
         }
-        // Legacy Gradio 3: { msg: 'process_completed', output: { data } }
+        // Gradio 4 keep-waiting messages ('estimation',
+        // 'process_starts', 'process_generating', 'heartbeat') fall
+        // through with nothing to do — the read loop and its ~30s
+        // progress cadence carry on exactly as before; the completion
+        // message itself is handled next.
+        // Legacy Gradio 3 / Gradio 4: { msg: 'process_completed', output: { data } }
         if (payload.msg === 'process_completed' && payload.output?.data) {
           return payload.output.data;
         }
@@ -710,6 +755,12 @@ async function hfReadQueueStream(
       // Ignore stream cleanup errors
     }
   }
+  // The stream ended (server close or deadline) with neither a
+  // completion nor an explicit error — never stay silent about it.
+  logProviderError(
+    `hf ${label || 'space'} queue stream`,
+    new Error('stream ended without completion'),
+  );
   return null;
 }
 
@@ -731,7 +782,10 @@ async function hfReadQueueStream(
  *    takes exactly [image, audio].
  *  - Stream: GET {base}/queue/data?session_hash=<the same generated
  *    hash> (SSE, read by the shared hfReadQueueStream) until
- *    process_completed.
+ *    process_completed. Gradio 4 speaks a DATA-ONLY msg dialect (no
+ *    `event:` lines) — handled by the reader since v1.2.8, which also
+ *    re-reads the stream after a silent ending (Gradio 4 replays the
+ *    session state on reconnect).
  *  - Result: data[0] is the video FileData -> download via its .url
  *    first (proven), then {base}/gradio_api/file=<path>, then
  *    {base}/file/<path>.
@@ -810,22 +864,41 @@ async function hfWav2LipAnimate(params: {
     }`,
   );
 
-  const streamRes = await fetch(
-    `${base}/queue/data?session_hash=${encodeURIComponent(sessionHash)}`,
-    {
+  // Read the queue/data SSE stream (Gradio 4 msg dialect — see
+  // hfReadQueueStream). If the stream ends WITHOUT an explicit error
+  // and budget remains, Gradio 4 serves the session's current state
+  // (including a finished result) again on reconnect, so wait ~3s and
+  // re-GET the same URL instead of giving up (v1.2.8 — on v1.2.7 the
+  // reader missed the Gradio 4 dialect and a completed job was never
+  // recognized). An explicit error event stops immediately.
+  const streamUrl = `${base}/queue/data?session_hash=${encodeURIComponent(sessionHash)}`;
+  let data: Array<unknown> | null = null;
+  let terminalError = false;
+  let reconnects = 0;
+  while (!data && !terminalError) {
+    const streamRes = await fetch(streamUrl, {
       headers: hfAuthHeaders(params.token),
       signal: AbortSignal.timeout(remain()),
-    },
-  );
-  if (!streamRes.ok) {
-    const errBody = await streamRes.text().catch(() => '');
-    logProviderError(
-      'hf wav2lip queue/data stream',
-      new Error(`HTTP ${streamRes.status} body: ${errBody.slice(0, 300)}`),
-    );
-    return null;
+    });
+    if (!streamRes.ok) {
+      const errBody = await streamRes.text().catch(() => '');
+      logProviderError(
+        'hf wav2lip queue/data stream',
+        new Error(`HTTP ${streamRes.status} body: ${errBody.slice(0, 300)}`),
+      );
+      return null;
+    }
+    data = await hfReadQueueStream(streamRes, params.deadline, 'wav2lip', {
+      onTerminalError: () => {
+        terminalError = true;
+      },
+    });
+    if (data || terminalError) break;
+    if (params.deadline - Date.now() <= 5000) break;
+    reconnects += 1;
+    console.log(`[animator] wav2lip stream reconnect ${reconnects}`);
+    await new Promise((resolve) => setTimeout(resolve, 3000));
   }
-  const data = await hfReadQueueStream(streamRes, params.deadline, 'wav2lip');
   const out = data?.[0] as { path?: string; url?: string } | undefined;
   if (!out) return null;
   // Download routes, tried in order: the payload .url is PROVEN live
