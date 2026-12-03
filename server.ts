@@ -31,6 +31,12 @@ import {
 } from './server/auth.ts';
 import { assertPathInside, db, RENDERS_DIR } from './server/db.ts';
 import {
+  initServiceKeys,
+  isServiceKeyName,
+  serviceKeyStatus,
+  setServiceKey,
+} from './server/serviceKeys.ts';
+import {
   buildTikTokAuthUrl,
   buildYouTubeAuthUrl,
   exchangeTikTokCode,
@@ -56,6 +62,12 @@ import {
 } from './server/voices.ts';
 
 const PORT = Number(process.env.PORT || 3000);
+
+// Load owner-entered service keys (admin-panel vault) BEFORE any route or
+// AI call can run: fills process.env gaps from the encrypted store and
+// rebuilds the Gemini clients if GEMINI_API_KEY came from the vault.
+initServiceKeys();
+
 const app = express();
 app.set('trust proxy', 1);
 app.use(express.json({ limit: '25mb' }));
@@ -327,6 +339,45 @@ app.get(
       .prepare('SELECT * FROM login_audit_logs ORDER BY created_at DESC LIMIT 100')
       .all();
     res.json({ logs });
+  },
+);
+
+// ======================= SERVICE KEYS VAULT (OWNER ONLY) =======================
+// Keys are write-only from the UI: status returns booleans only, values are
+// stored encrypted on the server and never sent back to any client.
+
+app.get(
+  '/api/admin/service-keys',
+  authenticateMiddleware,
+  requireAdminMiddleware,
+  (_req, res) => {
+    res.json({ keys: serviceKeyStatus() });
+  },
+);
+
+app.post(
+  '/api/admin/service-keys',
+  authenticateMiddleware,
+  requireAdminMiddleware,
+  (req, res) => {
+    const { name, value } = req.body as { name?: unknown; value?: unknown };
+    if (!isServiceKeyName(name)) {
+      res.status(400).json({ error: 'اسم مفتاح غير مدعوم.' });
+      return;
+    }
+    if (typeof value !== 'string') {
+      res.status(400).json({ error: 'قيمة المفتاح غير صالحة.' });
+      return;
+    }
+    try {
+      // Empty value clears the key; a non-empty value is saved encrypted
+      // and applied live (Gemini client rebuilds automatically).
+      setServiceKey(name, value);
+    } catch {
+      res.status(500).json({ error: 'تعذر حفظ المفتاح على الخادم.' });
+      return;
+    }
+    res.json({ ok: true, keys: serviceKeyStatus() });
   },
 );
 

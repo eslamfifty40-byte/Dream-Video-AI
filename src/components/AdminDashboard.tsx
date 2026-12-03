@@ -5,6 +5,7 @@ import {
   LogOut,
   Plus,
   RefreshCw,
+  Save,
   ShieldAlert,
   Smartphone,
   Trash2,
@@ -13,6 +14,34 @@ import {
 import React, { useCallback, useEffect, useState } from 'react';
 import { apiFetch } from '../lib/api';
 import type { AdminCodeRow, AuditLogRow } from '../types';
+
+const SERVICE_KEY_FIELDS: { name: string; label: string; hint: string }[] = [
+  {
+    name: 'GEMINI_API_KEY',
+    label: 'مفتاح Gemini',
+    hint: 'محرك توليد المشاهد والتعليق الصوتي الأساسي',
+  },
+  {
+    name: 'HF_TOKEN',
+    label: 'توكن Hugging Face',
+    hint: 'التحريك المجاني للراوي (SadTalker / EchoMimic) وتوليد الصور',
+  },
+  {
+    name: 'ELEVENLABS_API_KEY',
+    label: 'مفتاح ElevenLabs',
+    hint: 'أصوات إضافية واستنساخ الصوت (اختياري)',
+  },
+  {
+    name: 'REPLICATE_API_TOKEN',
+    label: 'توكن Replicate',
+    hint: 'تحريك SadTalker المدفوع (مسار احتياطي)',
+  },
+  {
+    name: 'WAV2LIP_API_URL',
+    label: 'رابط Wav2Lip',
+    hint: 'اختياري — خادم مزامنة شفاه خارجي إن وجد',
+  },
+];
 
 interface AdminDashboardProps {
   onLogout: () => void;
@@ -29,6 +58,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onLogout }) => {
   const [newlyGeneratedCode, setNewlyGeneratedCode] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [keyStatus, setKeyStatus] = useState<Record<string, boolean>>({});
+  const [keyInputs, setKeyInputs] = useState<Record<string, string>>({});
+  const [savingKey, setSavingKey] = useState<string | null>(null);
+  const [savedKey, setSavedKey] = useState<string | null>(null);
 
   const loadData = useCallback(async () => {
     try {
@@ -40,6 +73,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onLogout }) => {
       setLogs(lRes.logs);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'تعذر تحميل بيانات الإدارة.');
+    }
+    try {
+      const kRes = await apiFetch<{ keys: Record<string, boolean> }>(
+        '/api/admin/service-keys',
+      );
+      setKeyStatus(kRes.keys);
+    } catch {
+      // Keys section stays empty if the endpoint is unavailable.
     }
   }, []);
 
@@ -98,6 +139,31 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onLogout }) => {
       await loadData();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'فشل حذف الكود.');
+    }
+  };
+
+  const handleSaveServiceKey = async (name: string) => {
+    const value = (keyInputs[name] || '').trim();
+    if (!value) return;
+    setError(null);
+    setSavingKey(name);
+    try {
+      const res = await apiFetch<{ keys: Record<string, boolean> }>(
+        '/api/admin/service-keys',
+        {
+          method: 'POST',
+          body: JSON.stringify({ name, value }),
+        },
+      );
+      setKeyStatus(res.keys);
+      // The value is write-only: clear the field immediately after saving.
+      setKeyInputs((prev) => ({ ...prev, [name]: '' }));
+      setSavedKey(name);
+      setTimeout(() => setSavedKey(null), 2500);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'تعذر حفظ المفتاح.');
+    } finally {
+      setSavingKey(null);
     }
   };
 
@@ -236,6 +302,82 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onLogout }) => {
               </button>
             </div>
           )}
+        </section>
+
+        <section className="rounded-2xl border border-white/10 bg-[#100E18] p-6">
+          <h2 className="font-display text-lg font-bold text-white">
+            مفاتيح الخدمات
+          </h2>
+          <p className="mt-1.5 text-xs leading-relaxed text-zinc-400">
+            المفاتيح تُحفظ مشفّرة على الخادم ولا تظهر مرة أخرى — تُدخل هنا مرة
+            واحدة فقط، وتعمل فوراً من غير إعادة تشغيل.
+          </p>
+          <div className="mt-5 space-y-4">
+            {SERVICE_KEY_FIELDS.map((field) => {
+              const isSet = Boolean(keyStatus[field.name]);
+              const value = keyInputs[field.name] || '';
+              return (
+                <div
+                  key={field.name}
+                  className="grid gap-3 md:grid-cols-[1fr_auto] md:items-end"
+                >
+                  <div>
+                    <label className="flex flex-wrap items-center gap-2 text-xs font-medium text-zinc-300">
+                      {field.label}
+                      {isSet ? (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 border border-emerald-500/30 px-2 py-0.5 text-[11px] font-semibold text-emerald-300">
+                          <Check className="h-3 w-3" />
+                          مُدخل
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center rounded-full bg-white/5 border border-white/10 px-2 py-0.5 text-[11px] font-semibold text-zinc-400">
+                          غير مُدخل
+                        </span>
+                      )}
+                      <span className="font-normal text-zinc-500">
+                        {field.hint}
+                      </span>
+                    </label>
+                    <input
+                      type="password"
+                      dir="ltr"
+                      autoComplete="off"
+                      value={value}
+                      onChange={(e) =>
+                        setKeyInputs((prev) => ({
+                          ...prev,
+                          [field.name]: e.target.value,
+                        }))
+                      }
+                      placeholder={
+                        isSet
+                          ? '•••••••••• — الصق قيمة جديدة للاستبدال'
+                          : 'الصق المفتاح هنا'
+                      }
+                      className="mt-1.5 w-full min-h-[44px] rounded-xl border border-white/15 bg-[#07060B] px-3.5 font-mono-num text-sm text-white focus:border-amber-500 focus:outline-none"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    disabled={!value.trim() || savingKey === field.name}
+                    onClick={() => handleSaveServiceKey(field.name)}
+                    className="flex min-h-[44px] items-center justify-center gap-2 rounded-xl bg-purple-600 px-5 py-2.5 text-sm font-bold text-white hover:bg-purple-500 disabled:opacity-50 whitespace-nowrap"
+                  >
+                    {savedKey === field.name ? (
+                      <Check className="h-4 w-4" />
+                    ) : (
+                      <Save className="h-4 w-4" />
+                    )}
+                    {savingKey === field.name
+                      ? 'جاري الحفظ...'
+                      : savedKey === field.name
+                        ? 'تم الحفظ'
+                        : 'حفظ'}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
         </section>
 
         <section>

@@ -38,8 +38,20 @@ function createTtsClient() {
   });
 }
 
-const ai = createGeminiClient();
-const ttsAi = createTtsClient();
+let ai = createGeminiClient();
+let ttsAi = createTtsClient();
+
+/**
+ * Rebuild the Gemini clients from the CURRENT process.env.GEMINI_API_KEY.
+ * Called by the runtime service-keys vault (server/serviceKeys.ts) when the
+ * owner saves or clears the Gemini key from the admin panel, and once at
+ * startup after vault keys are loaded — so key changes apply live with no
+ * restart.
+ */
+export function resetGeminiClients(): void {
+  ai = createGeminiClient();
+  ttsAi = createTtsClient();
+}
 
 export interface FaceLockProfile {
   identityHash: string;
