@@ -14,6 +14,7 @@ import {
 } from './aiEngine.ts';
 import { decryptBuffer, encryptBuffer } from './crypto.ts';
 import {
+  describeProviderError,
   logProviderError,
   upstreamReasonShort,
 } from './providerErrors.ts';
@@ -2211,12 +2212,78 @@ async function executeRenderJob(
     `UPDATE projects SET status = 'rendering', current_stage = 'جاري تجهيز الأصوات وتحريك المشاهد...', error_message = NULL, updated_at = ? WHERE id = ?`,
   ).run(new Date().toISOString(), project.id);
 
-  // Render scene-by-scene with resume support
+  // Render scene-by-scene with resume support.
+  // v1.2.12 (owner order): (a) AUTO-RESUME — a retryable provider stop
+  // (Gemini 429 quota / 5xx / timeout / network) no longer parks the job
+  // waiting for a human to press «استكمال الآن»; the same scene is retried
+  // automatically with growing backoff, and the stage text says so.
+  // (b) SPEED — two scenes render concurrently in full renders; every
+  // per-scene file is index-named (scene_N.*, speech_N.wav, broll_N.png),
+  // so parallel scenes never touch each other's files.
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  const isRetryableProviderError = (err: unknown): boolean => {
+    const info = describeProviderError(err);
+    if (
+      info.code === 'API_KEY_INVALID' ||
+      info.code === 'PERMISSION_DENIED' ||
+      info.code === 'UNAUTHENTICATED' ||
+      info.status === 400 ||
+      info.status === 401 ||
+      info.status === 403 ||
+      info.status === 404
+    ) {
+      return false;
+    }
+    return (
+      info.status === 429 ||
+      info.code === 'RESOURCE_EXHAUSTED' ||
+      info.code === 'TIMEOUT' ||
+      info.status === null ||
+      (info.status !== null && info.status >= 500)
+    );
+  };
+  const renderSceneWithAutoResume = async (
+    i: number,
+  ): Promise<Awaited<ReturnType<typeof renderSingleSceneClip>>> => {
+    const MAX_AUTO_RETRIES = 8;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await renderSingleSceneClip({
+          projectId: project.id,
+          ownerCodeId,
+          scene: scenes[i],
+          sceneIndex: i,
+          projectDir,
+          narratorPortraitPath,
+          narratorBuffer,
+          faceLock,
+          genre: project.genre,
+          aspectRatio: project.aspect_ratio,
+          dims,
+          overlays,
+        });
+      } catch (err) {
+        if (attempt >= MAX_AUTO_RETRIES || !isRetryableProviderError(err)) {
+          throw err;
+        }
+        const waitSec = Math.min(300, 45 * (attempt + 1));
+        db.prepare(
+          `UPDATE projects SET current_stage = ?, updated_at = ? WHERE id = ?`,
+        ).run(
+          `توقف مؤقت من مقدم الخدمة — استكمال تلقائي بعد ${waitSec} ثانية (محاولة ${attempt + 1} من ${MAX_AUTO_RETRIES})`,
+          new Date().toISOString(),
+          project.id,
+        );
+        await sleep(waitSec * 1000);
+      }
+    }
+  };
+
+  const pendingScenes: number[] = [];
   for (let i = 0; i < scenes.length; i++) {
     if (typeof singleSceneIndex === 'number' && i !== singleSceneIndex) {
       continue;
     }
-
     const existingClip = path.join(projectDir, `scene_${i}.mp4`);
     if (
       typeof singleSceneIndex !== 'number' &&
@@ -2226,38 +2293,24 @@ async function executeRenderJob(
     ) {
       continue;
     }
+    pendingScenes.push(i);
+  }
 
-    scenes[i].status = 'rendering';
-    db.prepare('UPDATE projects SET scenes_json = ?, updated_at = ? WHERE id = ?').run(
-      JSON.stringify(scenes),
-      new Date().toISOString(),
-      project.id,
-    );
-
-    const rendered = await renderSingleSceneClip({
-      projectId: project.id,
-      ownerCodeId,
-      scene: scenes[i],
-      sceneIndex: i,
-      projectDir,
-      narratorPortraitPath,
-      narratorBuffer,
-      faceLock,
-      genre: project.genre,
-      aspectRatio: project.aspect_ratio,
-      dims,
-      overlays,
-    });
-
-    scenes[i].status = 'done';
-    scenes[i].durationSec = Number(rendered.actualDurationSec.toFixed(2));
-    scenes[i].usedProvider = rendered.provider;
-
+  let fatalError: unknown = null;
+  let cursor = 0;
+  const persistProgress = () => {
+    let contiguous = project.last_completed_scene_index;
+    while (
+      contiguous + 1 < scenes.length &&
+      scenes[contiguous + 1].status === 'done'
+    ) {
+      contiguous++;
+    }
+    const doneCount = scenes.filter((s) => s.status === 'done').length;
     const progressPct =
       typeof singleSceneIndex === 'number'
         ? 88
-        : Math.min(85, Math.round(((i + 1) / scenes.length) * 85));
-
+        : Math.min(85, Math.round((doneCount / scenes.length) * 85));
     db.prepare(
       `UPDATE projects
        SET scenes_json = ?, progress = ?, last_completed_scene_index = ?, current_stage = ?, updated_at = ?
@@ -2265,12 +2318,39 @@ async function executeRenderJob(
     ).run(
       JSON.stringify(scenes),
       progressPct,
-      Math.max(project.last_completed_scene_index, i),
-      `تم تجهيز المشهد ${i + 1} من ${scenes.length}`,
+      contiguous,
+      `تم تجهيز المشهد ${doneCount} من ${scenes.length}`,
       new Date().toISOString(),
       project.id,
     );
-  }
+  };
+  const sceneWorker = async () => {
+    while (cursor < pendingScenes.length && !fatalError) {
+      const i = pendingScenes[cursor++];
+      scenes[i].status = 'rendering';
+      db.prepare('UPDATE projects SET scenes_json = ?, updated_at = ? WHERE id = ?').run(
+        JSON.stringify(scenes),
+        new Date().toISOString(),
+        project.id,
+      );
+      try {
+        const rendered = await renderSceneWithAutoResume(i);
+        scenes[i].status = 'done';
+        scenes[i].durationSec = Number(rendered.actualDurationSec.toFixed(2));
+        scenes[i].usedProvider = rendered.provider;
+      } catch (err) {
+        if (!fatalError) fatalError = err;
+      }
+      persistProgress();
+    }
+  };
+  const concurrency = typeof singleSceneIndex === 'number' ? 1 : 2;
+  await Promise.all(
+    Array.from({ length: Math.min(concurrency, pendingScenes.length) }, () =>
+      sceneWorker(),
+    ),
+  );
+  if (fatalError) throw fatalError;
 
   // Final Assembly Stage: Concatenate + Background Music Ducking + Arabic RTL Captions
   db.prepare(
