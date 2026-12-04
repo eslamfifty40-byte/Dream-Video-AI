@@ -26,6 +26,7 @@ import {
   loginAsAdmin,
   loginWithActivationCode,
   requireAdminMiddleware,
+  revealActivationCode,
   rotateRefreshToken,
   setRefreshCookie,
   verifyCookieCsrf,
@@ -368,13 +369,20 @@ app.get(
   authenticateMiddleware,
   requireAdminMiddleware,
   (_req, res) => {
-    const codes = db
+    const rows = db
       .prepare(
-        `SELECT id, code_prefix, label, is_active, expires_at, max_credits, used_credits,
+        `SELECT id, code_prefix, code_encrypted, label, is_active, expires_at, max_credits, used_credits,
                 device_fingerprint_hash IS NOT NULL AS device_bound, device_label, failed_attempts, locked_until, created_at, last_login_at
          FROM activation_codes ORDER BY created_at DESC`,
       )
-      .all();
+      .all() as Array<Record<string, unknown>>;
+    // v1.2.10: the owner asked to SEE and COPY his codes from the admin
+    // panel. Admin-only endpoint: attach the decrypted plain code when
+    // one is stored (null for legacy hash-only codes). Never log it.
+    const codes = rows.map(({ code_encrypted, ...rest }) => ({
+      ...rest,
+      plain_code: revealActivationCode(code_encrypted as string | null),
+    }));
     res.json({ codes });
   },
 );

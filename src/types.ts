@@ -106,6 +106,10 @@ export interface NotificationItem {
 export interface AdminCodeRow {
   id: string;
   code_prefix: string;
+  /** Full activation code (v1.2.10), decrypted server-side for the admin
+   *  list so the owner can see/copy it. Null for legacy codes that were
+   *  stored hash-only before encrypted storage existed. */
+  plain_code?: string | null;
   label: string;
   is_active: number;
   expires_at: string | null;

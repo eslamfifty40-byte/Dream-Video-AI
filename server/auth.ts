@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
 import rateLimit from 'express-rate-limit';
 import jwt from 'jsonwebtoken';
-import { getJwtSecret, sha256 } from './crypto.ts';
+import { decryptText, encryptText, getJwtSecret, sha256 } from './crypto.ts';
 import { db, getAppSetting, setAppSetting } from './db.ts';
 
 export interface AuthPrincipal {
@@ -548,12 +548,13 @@ export async function generateActivationCodeRecord(params: {
       : null;
 
   db.prepare(
-    `INSERT INTO activation_codes (id, code_prefix, code_hash, label, is_active, expires_at, max_credits, used_credits, created_at)
-     VALUES (?, ?, ?, ?, 1, ?, ?, 0, ?)`,
+    `INSERT INTO activation_codes (id, code_prefix, code_hash, code_encrypted, label, is_active, expires_at, max_credits, used_credits, created_at)
+     VALUES (?, ?, ?, ?, ?, 1, ?, ?, 0, ?)`,
   ).run(
     id,
     prefix,
     codeHash,
+    encryptText(plainCode),
     params.label.trim(),
     expiresAt,
     params.maxCredits,
@@ -568,4 +569,22 @@ export async function generateActivationCodeRecord(params: {
     expiresAt,
     maxCredits: params.maxCredits,
   };
+}
+
+/**
+ * Decrypt a stored activation code for the ADMIN list (v1.2.10).
+ * Returns null for legacy codes created before codes were stored
+ * encrypted, or when the stored value cannot be decrypted (e.g. the
+ * encryption key changed) — the admin UI then falls back to the
+ * masked prefix for that row.
+ */
+export function revealActivationCode(
+  codeEncrypted: string | null | undefined,
+): string | null {
+  if (!codeEncrypted) return null;
+  try {
+    return decryptText(codeEncrypted);
+  } catch {
+    return null;
+  }
 }

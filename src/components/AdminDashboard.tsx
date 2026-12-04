@@ -237,6 +237,31 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onLogout }) => {
     setTimeout(() => setCopied(false), 2000);
   };
 
+  // v1.2.10: per-row copy for codes listed in the admin table.
+  const [copiedCodeId, setCopiedCodeId] = useState<string | null>(null);
+  const copyRowCode = async (id: string, plain: string) => {
+    try {
+      await navigator.clipboard.writeText(plain);
+    } catch {
+      // WebView clipboard can reject without a user-gesture context:
+      // fall back to a temporary textarea + execCommand.
+      const ta = document.createElement('textarea');
+      ta.value = plain;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      try {
+        document.execCommand('copy');
+      } catch {
+        // ignore — the code stays visible for manual copying
+      }
+      document.body.removeChild(ta);
+    }
+    setCopiedCodeId(id);
+    setTimeout(() => setCopiedCodeId(null), 2000);
+  };
+
   return (
     <div className="min-h-screen overflow-x-clip bg-[#07060B] text-[#F5F3FF]">
       <header className="border-b border-white/10 bg-[#100E18]">
@@ -539,7 +564,31 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onLogout }) => {
                           dir="ltr"
                           className="px-4 py-3 font-mono-num text-xs text-purple-300 text-right"
                         >
-                          {c.code_prefix}••••
+                          {c.plain_code ? (
+                            <span className="inline-flex items-center gap-1.5">
+                              <span className="select-all">{c.plain_code}</span>
+                              <button
+                                type="button"
+                                onClick={() => copyRowCode(c.id, c.plain_code!)}
+                                title="نسخ الكود"
+                                className="inline-flex min-h-[28px] items-center gap-1 rounded-md border border-white/10 px-2 py-0.5 text-[11px] text-zinc-200 hover:bg-white/10 whitespace-nowrap"
+                              >
+                                {copiedCodeId === c.id ? (
+                                  <Check className="h-3.5 w-3.5 text-emerald-400" />
+                                ) : (
+                                  <Copy className="h-3.5 w-3.5" />
+                                )}
+                                {copiedCodeId === c.id ? 'اتنسخ' : 'نسخ'}
+                              </button>
+                            </span>
+                          ) : (
+                            <span>
+                              {c.code_prefix}••••
+                              <span className="block text-[10px] text-zinc-500" dir="rtl">
+                                كود قديم — ظهر عند إنشائه فقط
+                              </span>
+                            </span>
+                          )}
                         </td>
                         <td className="px-4 py-3 text-xs text-zinc-300">
                           {c.device_bound ? 'مربوط بجهاز' : 'بانتظار التفعيل'}

@@ -37,6 +37,7 @@ db.exec(`
     id TEXT PRIMARY KEY,
     code_prefix TEXT NOT NULL,
     code_hash TEXT NOT NULL,
+    code_encrypted TEXT,
     label TEXT NOT NULL,
     is_active INTEGER NOT NULL DEFAULT 1,
     expires_at TEXT,
@@ -155,6 +156,19 @@ db.exec(`
 
   CREATE INDEX IF NOT EXISTS idx_notifications_owner ON notifications(owner_code_id);
 `);
+
+// Migration (v1.2.10): store each activation code encrypted alongside its
+// hash so the owner can SEE and COPY his codes again from the admin panel
+// (he lost a code because the list only showed a masked prefix). Codes
+// created before this migration stay hash-only (plain_code = null).
+{
+  const cols = db
+    .prepare('PRAGMA table_info(activation_codes)')
+    .all() as Array<{ name: string }>;
+  if (!cols.some((c) => c.name === 'code_encrypted')) {
+    db.exec('ALTER TABLE activation_codes ADD COLUMN code_encrypted TEXT');
+  }
+}
 
 // Migration (v1.1.3): free-form video duration in exact seconds.
 // The owner picks any length (minutes + seconds, 30s..30min), so projects
