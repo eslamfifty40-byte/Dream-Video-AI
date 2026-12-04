@@ -237,10 +237,17 @@ export const FlowStudio: React.FC<FlowStudioProps> = ({
     scenes,
   ]);
 
-  // Poll active render job progress
+  // Poll active render job progress.
+  // v1.2.13: the old effect stopped polling the moment local status left
+  // 'rendering', and background tabs throttle timers — together they froze
+  // the progress panel (it showed 26% while the server was already at
+  // 61%). Now: keep polling through 'failed' too (the server auto-resumes
+  // since v1.2.12, so status flips back to 'rendering' on its own), and
+  // force an immediate refresh whenever the tab becomes visible again.
   useEffect(() => {
-    if (!activeProjectId || renderStatus !== 'rendering') return;
-    const interval = window.setInterval(async () => {
+    if (!activeProjectId || renderStatus === 'completed') return;
+    let cancelled = false;
+    const tick = async () => {
       try {
         const st = await apiFetch<{
           status: 'draft' | 'rendering' | 'completed' | 'failed';
@@ -250,6 +257,7 @@ export const FlowStudio: React.FC<FlowStudioProps> = ({
           hasOutputVideo: boolean;
           errorMessage: string | null;
         }>(`/api/projects/${activeProjectId}/status`);
+        if (cancelled) return;
 
         setRenderStatus(st.status);
         setRenderProgress(st.progress);
@@ -261,6 +269,7 @@ export const FlowStudio: React.FC<FlowStudioProps> = ({
           const url = await fetchAuthorizedBlobUrl(
             `/api/projects/${activeProjectId}/video`,
           );
+          if (cancelled) return;
           setOutputVideoBlobUrl(url);
           await onProjectsChange();
           await onCreditsRefresh();
@@ -268,9 +277,20 @@ export const FlowStudio: React.FC<FlowStudioProps> = ({
       } catch {
         // Keep polling gracefully
       }
-    }, 2500);
-
-    return () => window.clearInterval(interval);
+    };
+    const interval = window.setInterval(tick, 2500);
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') void tick();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    window.addEventListener('focus', onVisible);
+    void tick();
+    return () => {
+      cancelled = true;
+      window.clearInterval(interval);
+      document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('focus', onVisible);
+    };
   }, [activeProjectId, renderStatus, onProjectsChange, onCreditsRefresh]);
 
   const handleCreateNewProject = async () => {
