@@ -1500,11 +1500,288 @@ export async function animateNarratorWithFreeHfSpaces(params: {
   return null;
 }
 
+// ---------------------------------------------------------------------------
+// Chunked TTS (v1.2.15) — one consistent narrator voice across the video.
+//
+// Owner verdict on v1.2.14's first video: the narrator voice CHANGED
+// between scenes, because narration was synthesized in one small Gemini
+// TTS call per scene and each independent call drifts in timbre and
+// prosody. From v1.2.15 the pending scenes of a full render are grouped
+// into larger chunks (consecutive scenes, same voice + tone, up to
+// CHUNK_TTS_MAX_SCENES scenes or CHUNK_TTS_MAX_CHARS characters,
+// whichever comes first; a scene is never split). Each chunk is
+// synthesized in ONE TTS call — same voice id and the same fixed style
+// instruction the per-scene call already builds — with a clear pause
+// marker between scene texts, then split back into the usual
+// speech_N.wav files by detecting the inserted silences.
+//
+// Chunking is strictly an optimization layer: if synthesis, silence
+// detection, or segment-count validation fails for a chunk, those
+// scenes silently fall back to the existing per-scene TTS inside
+// renderSingleSceneClip. Chunking alone never fails a render.
+// ---------------------------------------------------------------------------
+export const CHUNK_TTS_MAX_SCENES = 4;
+export const CHUNK_TTS_MAX_CHARS = 650;
+const CHUNK_TTS_SEPARATOR = '\n...\n';
+const CHUNK_SILENCE_NOISE = '-45dB';
+const CHUNK_SILENCE_MIN_SEC = 0.6;
+
+export interface SilenceInterval {
+  startSec: number;
+  endSec: number;
+  durationSec: number;
+}
+
+/** Detect silence intervals in a WAV via ffmpeg's silencedetect filter. */
+export async function detectSilenceIntervals(
+  wavPath: string,
+): Promise<SilenceInterval[]> {
+  const { stderr } = await execFileAsync('ffmpeg', [
+    '-i',
+    wavPath,
+    '-af',
+    `silencedetect=noise=${CHUNK_SILENCE_NOISE}:d=${CHUNK_SILENCE_MIN_SEC}`,
+    '-f',
+    'null',
+    '-',
+  ]);
+  const intervals: SilenceInterval[] = [];
+  let pendingStart: number | null = null;
+  for (const line of String(stderr).split('\n')) {
+    const startMatch = /silence_start:\s*([\d.]+)/.exec(line);
+    if (startMatch) {
+      pendingStart = Number(startMatch[1]);
+      continue;
+    }
+    const endMatch =
+      /silence_end:\s*([\d.]+)\s*\|\s*silence_duration:\s*([\d.]+)/.exec(line);
+    if (endMatch && pendingStart !== null) {
+      intervals.push({
+        startSec: pendingStart,
+        endSec: Number(endMatch[1]),
+        durationSec: Number(endMatch[2]),
+      });
+      pendingStart = null;
+    }
+  }
+  if (pendingStart !== null) {
+    // A silence that runs to end-of-file has no silence_end line.
+    const total = await probeMediaDurationSec(wavPath);
+    if (total > pendingStart) {
+      intervals.push({
+        startSec: pendingStart,
+        endSec: total,
+        durationSec: total - pendingStart,
+      });
+    }
+  }
+  return intervals.sort((a, b) => a.startSec - b.startSec);
+}
+
+/**
+ * Turn detected silences into per-scene segments. The chunk must contain
+ * EXACTLY (sceneCount - 1) internal silences — the inserted separators,
+ * in order. Any other count means the TTS did not pause where expected
+ * (or paused inside a scene), so the split is rejected (null) and the
+ * caller falls back to per-scene TTS for the whole chunk.
+ */
+export function chunkSpeechSegments(
+  totalDurationSec: number,
+  silences: SilenceInterval[],
+  sceneCount: number,
+): Array<{ startSec: number; endSec: number }> | null {
+  if (sceneCount < 1 || totalDurationSec <= 0) return null;
+  if (sceneCount === 1) return [{ startSec: 0, endSec: totalDurationSec }];
+  const internal = silences.filter(
+    (s) => s.startSec > 0.1 && s.endSec < totalDurationSec - 0.1,
+  );
+  if (internal.length !== sceneCount - 1) return null;
+  const segments: Array<{ startSec: number; endSec: number }> = [];
+  let cursor = 0;
+  for (const s of internal) {
+    segments.push({ startSec: cursor, endSec: s.startSec });
+    cursor = s.endSec;
+  }
+  segments.push({ startSec: cursor, endSec: totalDurationSec });
+  if (segments.some((seg) => seg.endSec - seg.startSec < 0.2)) return null;
+  return segments;
+}
+
+/**
+ * Split a chunk WAV into speech_<sceneIndex>.wav files (24 kHz mono,
+ * the same format per-scene synthesis produces). Returns false on any
+ * mismatch/failure so the caller falls back to per-scene TTS.
+ */
+export async function splitChunkAudioBySilence(params: {
+  chunkWavPath: string;
+  projectDir: string;
+  sceneIndices: number[];
+}): Promise<boolean> {
+  try {
+    const total = await probeMediaDurationSec(params.chunkWavPath);
+    if (!Number.isFinite(total) || total <= 0) return false;
+    const silences = await detectSilenceIntervals(params.chunkWavPath);
+    const segments = chunkSpeechSegments(
+      total,
+      silences,
+      params.sceneIndices.length,
+    );
+    if (!segments) return false;
+    for (let k = 0; k < segments.length; k++) {
+      const seg = segments[k];
+      const outPath = path.join(
+        params.projectDir,
+        `speech_${params.sceneIndices[k]}.wav`,
+      );
+      const tmpPath = `${outPath}.chunk.tmp.wav`;
+      await execFileAsync('ffmpeg', [
+        '-y',
+        '-i',
+        params.chunkWavPath,
+        '-ss',
+        seg.startSec.toFixed(3),
+        '-to',
+        seg.endSec.toFixed(3),
+        '-ac',
+        '1',
+        '-ar',
+        '24000',
+        tmpPath,
+      ]);
+      const dur = await probeMediaDurationSec(tmpPath);
+      const expected = seg.endSec - seg.startSec;
+      if (
+        !Number.isFinite(dur) ||
+        dur <= 0.15 ||
+        Math.abs(dur - expected) > 0.35
+      ) {
+        try {
+          fs.unlinkSync(tmpPath);
+        } catch {
+          // Ignore cleanup error
+        }
+        return false;
+      }
+      fs.renameSync(tmpPath, outPath);
+    }
+    return true;
+  } catch (err) {
+    logProviderError('chunked tts silence split', err);
+    return false;
+  }
+}
+
+/**
+ * Group pending scene indices into speech chunks: consecutive indices
+ * with the same voiceId and tone, at most CHUNK_TTS_MAX_SCENES scenes
+ * and CHUNK_TTS_MAX_CHARS characters per chunk (a single longer scene
+ * forms its own chunk; scenes are never split).
+ */
+export function groupScenesIntoSpeechChunks(
+  pendingIndices: number[],
+  scenes: GeneratedScene[],
+): number[][] {
+  const chunks: number[][] = [];
+  let current: number[] = [];
+  let currentChars = 0;
+  const flush = () => {
+    if (current.length > 0) chunks.push(current);
+    current = [];
+    currentChars = 0;
+  };
+  for (const idx of pendingIndices) {
+    const scene = scenes[idx];
+    const text = (scene?.text || '').trim();
+    if (!scene || !text) {
+      // An empty-text scene is left to the per-scene path and breaks
+      // the run so no chunk ever spans across it.
+      flush();
+      continue;
+    }
+    const prevIdx = current[current.length - 1];
+    const prev = prevIdx !== undefined ? scenes[prevIdx] : undefined;
+    const breaks =
+      prev !== undefined &&
+      (idx !== prevIdx + 1 ||
+        scene.voiceId !== prev.voiceId ||
+        scene.tone !== prev.tone ||
+        current.length >= CHUNK_TTS_MAX_SCENES ||
+        currentChars + text.length > CHUNK_TTS_MAX_CHARS);
+    if (breaks) flush();
+    current.push(idx);
+    currentChars += text.length;
+  }
+  flush();
+  return chunks;
+}
+
+/**
+ * Pre-generate narration for pending scenes in chunks. Returns a map
+ * sceneIndex -> TTS provider for every scene whose speech_N.wav was
+ * produced by a successful chunk synthesis + silence split. Scenes not
+ * in the map are rendered with the classic per-scene TTS. This function
+ * never throws: chunking must never fail a render by itself.
+ */
+async function prepareChunkedSpeech(params: {
+  pendingIndices: number[];
+  scenes: GeneratedScene[];
+  projectDir: string;
+  ownerCodeId: string;
+}): Promise<Map<number, string>> {
+  const prepared = new Map<number, string>();
+  const chunks = groupScenesIntoSpeechChunks(
+    params.pendingIndices,
+    params.scenes,
+  ).filter((c) => c.length >= 2);
+  for (const chunk of chunks) {
+    const first = params.scenes[chunk[0]];
+    const chunkWavPath = path.join(
+      params.projectDir,
+      `speech_chunk_${chunk[0]}_${chunk[chunk.length - 1]}.wav`,
+    );
+    try {
+      const joinedText = chunk
+        .map((i) => params.scenes[i].text.trim())
+        .join(CHUNK_TTS_SEPARATOR);
+      const result = await synthesizeEgyptianSpeechWav({
+        text: joinedText,
+        voiceId: first.voiceId,
+        tone: first.tone,
+        ownerCodeId: params.ownerCodeId,
+        outputWavPath: chunkWavPath,
+      });
+      // The local cadence placeholder is not real speech — leave these
+      // scenes to the per-scene path, which fails loudly exactly as
+      // before when no real provider answers.
+      if (result.provider === 'local-cadence-fallback') continue;
+      const ok = await splitChunkAudioBySilence({
+        chunkWavPath,
+        projectDir: params.projectDir,
+        sceneIndices: chunk,
+      });
+      if (ok) {
+        for (const i of chunk) prepared.set(i, result.provider);
+      }
+    } catch (err) {
+      // Fall back to per-scene TTS for this chunk — never fail here.
+      logProviderError('chunked tts synthesis', err);
+    } finally {
+      try {
+        if (fs.existsSync(chunkWavPath)) fs.unlinkSync(chunkWavPath);
+      } catch {
+        // Ignore cleanup error
+      }
+    }
+  }
+  return prepared;
+}
+
 export async function renderSingleSceneClip(params: {
   projectId: string;
   ownerCodeId: string;
   scene: GeneratedScene;
   sceneIndex: number;
+  preparedSpeechProvider?: string;
   projectDir: string;
   narratorPortraitPath: string | null;
   narratorBuffer: Buffer | null;
@@ -1517,14 +1794,26 @@ export async function renderSingleSceneClip(params: {
   const speechWavPath = path.join(params.projectDir, `speech_${params.sceneIndex}.wav`);
   const sceneMp4Path = path.join(params.projectDir, `scene_${params.sceneIndex}.mp4`);
 
-  // 1) Synthesize Egyptian Arabic voice with emotion + fallback
-  const ttsResult = await synthesizeEgyptianSpeechWav({
-    text: params.scene.text,
-    voiceId: params.scene.voiceId,
-    tone: params.scene.tone,
-    ownerCodeId: params.ownerCodeId,
-    outputWavPath: speechWavPath,
-  });
+  // 1) Synthesize Egyptian Arabic voice with emotion + fallback.
+  // v1.2.15: when the job pre-generated this scene's speech inside a
+  // chunked-TTS batch (one call for several consecutive scenes, split
+  // back by silence — see prepareChunkedSpeech), reuse that file so
+  // the narrator voice stays identical across scenes. Otherwise
+  // synthesize per-scene exactly as before.
+  const ttsResult =
+    params.preparedSpeechProvider && fs.existsSync(speechWavPath)
+      ? {
+          durationSec: await probeMediaDurationSec(speechWavPath),
+          provider: params.preparedSpeechProvider,
+          lastErrorReason: undefined as string | undefined,
+        }
+      : await synthesizeEgyptianSpeechWav({
+          text: params.scene.text,
+          voiceId: params.scene.voiceId,
+          tone: params.scene.tone,
+          ownerCodeId: params.ownerCodeId,
+          outputWavPath: speechWavPath,
+        });
 
   // LOUD FAILURE (v1.1.3): the local cadence synthesizer produces a
   // humming placeholder, not speech. A scene whose narration is not REAL
@@ -2242,6 +2531,10 @@ async function executeRenderJob(
       (info.status !== null && info.status >= 500)
     );
   };
+  // v1.2.15 chunked TTS: filled by prepareChunkedSpeech below, once
+  // the pending-scene list is known. Scenes absent from this map use
+  // the classic per-scene synthesis inside renderSingleSceneClip.
+  const preparedSpeech = new Map<number, string>();
   const renderSceneWithAutoResume = async (
     i: number,
   ): Promise<Awaited<ReturnType<typeof renderSingleSceneClip>>> => {
@@ -2253,6 +2546,7 @@ async function executeRenderJob(
           ownerCodeId,
           scene: scenes[i],
           sceneIndex: i,
+          preparedSpeechProvider: preparedSpeech.get(i),
           projectDir,
           narratorPortraitPath,
           narratorBuffer,
@@ -2294,6 +2588,28 @@ async function executeRenderJob(
       continue;
     }
     pendingScenes.push(i);
+  }
+
+  // v1.2.15 chunked TTS pre-pass (full renders only): synthesize the
+  // pending scenes' narration in large same-voice chunks so the voice
+  // no longer drifts between scenes, and split each chunk back into
+  // speech_N.wav files. Strictly best-effort — any scene not prepared
+  // here falls back to per-scene synthesis in renderSingleSceneClip,
+  // and a failure of the pre-pass itself never fails the render.
+  if (typeof singleSceneIndex !== 'number' && pendingScenes.length >= 2) {
+    try {
+      const prepared = await prepareChunkedSpeech({
+        pendingIndices: pendingScenes,
+        scenes,
+        projectDir,
+        ownerCodeId,
+      });
+      for (const [idx, provider] of prepared) {
+        preparedSpeech.set(idx, provider);
+      }
+    } catch (err) {
+      logProviderError('chunked tts preparation', err);
+    }
   }
 
   let fatalError: unknown = null;
