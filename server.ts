@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import express from 'express';
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
+import { promisify } from 'node:util';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -1245,6 +1246,150 @@ app.get('/api/projects/:id/video-file', (req, res) => {
 
   const safePath = assertPathInside(RENDERS_DIR, row.output_video_path);
   res.download(safePath, `DreamVideoAI_${projectId}.mp4`);
+});
+
+// ======================= PARTIAL VIDEO (completed scenes so far) =======================
+// Owner request (v1.2.14): never trap the owner behind a full render
+// again — at any moment, the scenes already rendered can be assembled
+// into one watchable MP4 (narrator voice + visuals; burned captions
+// and background music are added only in the final assembly) and
+// downloaded immediately, even while production is still running.
+const runFileAsync = promisify(execFile);
+
+app.post(
+  '/api/projects/:id/partial-video-link',
+  authenticateMiddleware,
+  async (req: AuthenticatedRequest, res) => {
+    const projectId = String(req.params.id);
+    const row = db
+      .prepare('SELECT id FROM projects WHERE id = ? AND owner_code_id = ?')
+      .get(projectId, req.principal!.subjectId) as { id: string } | undefined;
+    if (!row) {
+      res.status(404).json({ error: 'المشروع غير موجود.' });
+      return;
+    }
+    try {
+      const projectDir = assertPathInside(
+        RENDERS_DIR,
+        path.join(RENDERS_DIR, projectId),
+      );
+      const sceneFiles = (
+        fs.existsSync(projectDir) ? fs.readdirSync(projectDir) : []
+      )
+        .map((name) => {
+          const m = /^scene_(\d+)\.mp4$/.exec(name);
+          return m ? { name, index: Number(m[1]) } : null;
+        })
+        .filter((x): x is { name: string; index: number } => x !== null)
+        .sort((a, b) => a.index - b.index)
+        .map((x) => path.join(projectDir, x.name))
+        .filter((p) => fs.statSync(p).size > 0);
+      if (sceneFiles.length === 0) {
+        res.status(404).json({ error: 'لا توجد مشاهد مكتملة بعد.' });
+        return;
+      }
+      const partialPath = path.join(projectDir, 'partial.mp4');
+      const newestSceneMtime = Math.max(
+        ...sceneFiles.map((p) => fs.statSync(p).mtimeMs),
+      );
+      const needsBuild =
+        !fs.existsSync(partialPath) ||
+        fs.statSync(partialPath).mtimeMs < newestSceneMtime;
+      if (needsBuild) {
+        const listPath = path.join(projectDir, 'partial_concat.txt');
+        fs.writeFileSync(
+          listPath,
+          sceneFiles.map((p) => `file '${p}'`).join('\n'),
+          'utf8',
+        );
+        await runFileAsync(
+          'ffmpeg',
+          [
+            '-y',
+            '-f',
+            'concat',
+            '-safe',
+            '0',
+            '-i',
+            listPath,
+            '-c:v',
+            'libx264',
+            '-preset',
+            'veryfast',
+            '-crf',
+            '23',
+            '-c:a',
+            'aac',
+            '-b:a',
+            '160k',
+            '-movflags',
+            '+faststart',
+            partialPath,
+          ],
+          { timeout: 900_000, maxBuffer: 16 * 1024 * 1024 },
+        );
+        const probe = spawnSync(
+          'ffprobe',
+          [
+            '-v',
+            'error',
+            '-show_entries',
+            'format=duration',
+            '-of',
+            'csv=p=0',
+            partialPath,
+          ],
+          { encoding: 'utf8' },
+        );
+        const duration = Number.parseFloat(String(probe.stdout || '').trim());
+        if (!Number.isFinite(duration) || duration <= 0) {
+          fs.rmSync(partialPath, { force: true });
+          res.status(500).json({ error: 'تعذر تجميع المشاهد المكتملة.' });
+          return;
+        }
+      }
+      const token = signVideoDownloadToken(
+        projectId,
+        req.principal!.subjectId,
+      );
+      res.json({
+        url: `/api/projects/${projectId}/partial-file?dt=${encodeURIComponent(token)}`,
+        scenes: sceneFiles.length,
+      });
+    } catch {
+      res.status(500).json({ error: 'تعذر تجميع المشاهد المكتملة.' });
+    }
+  },
+);
+
+app.get('/api/projects/:id/partial-file', (req, res) => {
+  const projectId = String(req.params.id);
+  const subjectId = verifyVideoDownloadToken(
+    String(req.query.dt || ''),
+    projectId,
+  );
+  if (!subjectId) {
+    res
+      .status(401)
+      .json({ error: 'رابط التحميل منتهي أو غير صالح — أعد طلب التحميل من داخل التطبيق.' });
+    return;
+  }
+  const row = db
+    .prepare('SELECT id FROM projects WHERE id = ? AND owner_code_id = ?')
+    .get(projectId, subjectId) as { id: string } | undefined;
+  if (!row) {
+    res.status(404).json({ error: 'المشروع غير موجود.' });
+    return;
+  }
+  const partialPath = assertPathInside(
+    RENDERS_DIR,
+    path.join(RENDERS_DIR, projectId, 'partial.mp4'),
+  );
+  if (!fs.existsSync(partialPath)) {
+    res.status(404).json({ error: 'ملف الفيديو الجزئي غير متاح بعد.' });
+    return;
+  }
+  res.download(partialPath, `DreamVideoAI_${projectId}_partial.mp4`);
 });
 
 // ======================= OAUTH PUBLISHING & CRON SCHEDULER =======================

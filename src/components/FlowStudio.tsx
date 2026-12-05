@@ -590,6 +590,26 @@ export const FlowStudio: React.FC<FlowStudioProps> = ({
     }
   };
 
+  const handleDownloadPartial = async () => {
+    if (!activeProjectId) return;
+    try {
+      // v1.2.14: assemble the scenes completed so far into one MP4 and
+      // download it right away — the owner never has to wait for the
+      // full render to watch what already exists.
+      const { url } = await apiFetch<{ url: string }>(
+        `/api/projects/${activeProjectId}/partial-video-link`,
+        { method: 'POST' },
+      );
+      const a = document.createElement('a');
+      a.href = url;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    } catch {
+      setStudioAlert('لا توجد مشاهد مكتملة بعد للتحميل.');
+    }
+  };
+
   const handleShareDirect = async (channel: 'whatsapp' | 'telegram' | 'facebook' | 'native') => {
     const shareText = `شاهد فيديو "${title}" المصنوع بالذكاء الاصطناعي على Dream Video AI`;
     const shareUrl = window.location.href;
@@ -1159,6 +1179,22 @@ export const FlowStudio: React.FC<FlowStudioProps> = ({
                   <RotateCcw className="h-3.5 w-3.5" />
                   استكمال الآن
                 </button>
+              </div>
+            )}
+
+            {!outputVideoBlobUrl && (
+              <div className="flex flex-wrap items-center gap-3">
+                <button
+                  type="button"
+                  onClick={handleDownloadPartial}
+                  className="flex min-h-[44px] items-center gap-2 rounded-xl border border-amber-500/40 bg-amber-600/15 px-4 py-2 text-xs font-bold text-amber-200 hover:bg-amber-600/25 whitespace-nowrap"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  تحميل ما اكتمل حتى الآن
+                </button>
+                <span className="text-[11px] text-zinc-400">
+                  بيجمع المشاهد الخالصة في فيديو واحد فوراً — الترجمة والموسيقى بتتضاف في النسخة النهائية بس.
+                </span>
               </div>
             )}
 
