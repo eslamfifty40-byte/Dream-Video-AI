@@ -22,6 +22,10 @@ export const SERVICE_KEY_NAMES = [
   // v1.2.16: base URL of an XTTS-v2 Gradio Space — the free route for
   // real voice cloning («صوتي المستنسخ») when ElevenLabs is absent.
   'XTTS_API_URL',
+  // v1.2.17: base URL of an image-to-video Gradio Space (Wan I2V class)
+  // driving «وضع التمثيل الكامل» — the narrator ACTS (gestures,
+  // expressions, body movement) instead of lip-sync only.
+  'ACTING_API_URL',
 ] as const;
 
 export type ServiceKeyName = (typeof SERVICE_KEY_NAMES)[number];

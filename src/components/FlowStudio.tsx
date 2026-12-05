@@ -62,6 +62,11 @@ export const FlowStudio: React.FC<FlowStudioProps> = ({
       ? 'مدة الفيديو لازم تكون من 30 ثانية إلى 30 دقيقة.'
       : null;
   const [aspectRatio, setAspectRatio] = useState<'9:16' | '16:9' | '1:1'>('9:16');
+  // v1.2.17: narrator animation mode per project — 'lipsync' (classic)
+  // or 'acting' («التمثيل الكامل»: full body/hand performance).
+  const [narratorAnimationMode, setNarratorAnimationMode] = useState<
+    'lipsync' | 'acting'
+  >('lipsync');
   const [resolution, setResolution] = useState<'360p' | '720p' | '1080p'>('720p');
   const [captionsEnabled, setCaptionsEnabled] = useState(true);
   const [musicEnabled, setMusicEnabled] = useState(true);
@@ -139,6 +144,9 @@ export const FlowStudio: React.FC<FlowStudioProps> = ({
     setDurationMinText(String(Math.floor(loadedTotalSec / 60)));
     setDurationSecText(String(loadedTotalSec % 60));
     setAspectRatio(prj.aspect_ratio || '9:16');
+    setNarratorAnimationMode(
+      prj.narratorAnimationMode === 'acting' ? 'acting' : 'lipsync',
+    );
     setResolution(prj.resolution || '720p');
     setCaptionsEnabled(prj.captionsEnabled);
     setMusicEnabled(prj.musicEnabled);
@@ -186,6 +194,7 @@ export const FlowStudio: React.FC<FlowStudioProps> = ({
         musicEnabled,
         storyText,
         scenes,
+        narratorAnimationMode,
       }),
     });
     setActiveProjectId(created.id);
@@ -212,6 +221,7 @@ export const FlowStudio: React.FC<FlowStudioProps> = ({
             musicEnabled,
             storyText,
             scenes,
+            narratorAnimationMode,
           }),
         });
         setAutoSaveLabel('محفوظ تلقائياً');
@@ -230,6 +240,7 @@ export const FlowStudio: React.FC<FlowStudioProps> = ({
     durationMinText,
     durationSecText,
     aspectRatio,
+    narratorAnimationMode,
     resolution,
     captionsEnabled,
     musicEnabled,
@@ -307,6 +318,7 @@ export const FlowStudio: React.FC<FlowStudioProps> = ({
     await onProjectsChange();
     setActiveProjectId(created.id);
     setTitle(`مشروع جديد ${projects.length + 1}`);
+    setNarratorAnimationMode('lipsync');
     setStoryText('');
     setScenes([]);
     setHasNarratorImage(false);
@@ -538,6 +550,7 @@ export const FlowStudio: React.FC<FlowStudioProps> = ({
           musicEnabled,
           storyText,
           scenes,
+          narratorAnimationMode,
         }),
       });
       const form = new FormData();
@@ -596,6 +609,7 @@ export const FlowStudio: React.FC<FlowStudioProps> = ({
           musicEnabled,
           storyText,
           scenes,
+          narratorAnimationMode,
         }),
       });
       const form = new FormData();
@@ -755,14 +769,23 @@ export const FlowStudio: React.FC<FlowStudioProps> = ({
           musicEnabled,
           storyText,
           scenes,
+          narratorAnimationMode,
         }),
       });
-      await apiFetch(`/api/projects/${pid}/render`, {
-        method: 'POST',
-        body: JSON.stringify(
-          typeof singleSceneIndex === 'number' ? { singleSceneIndex } : {},
-        ),
-      });
+      const renderRes = await apiFetch<{ warnings?: string[] }>(
+        `/api/projects/${pid}/render`,
+        {
+          method: 'POST',
+          body: JSON.stringify(
+            typeof singleSceneIndex === 'number' ? { singleSceneIndex } : {},
+          ),
+        },
+      );
+      // v1.2.17: surface preflight warnings (e.g. acting mode chosen
+      // but the acting service is not configured yet).
+      if (renderRes.warnings?.length) {
+        setStudioAlert(renderRes.warnings.join(' '));
+      }
       setRenderStatus('rendering');
       setRenderStage(
         typeof singleSceneIndex === 'number'
@@ -1347,6 +1370,33 @@ export const FlowStudio: React.FC<FlowStudioProps> = ({
                 ))}
               </select>
             </div>
+
+            <div>
+              <label className="block text-xs font-medium text-zinc-300">
+                تحريك الراوي
+              </label>
+              <select
+                value={narratorAnimationMode}
+                onChange={(e) =>
+                  setNarratorAnimationMode(
+                    e.target.value as 'lipsync' | 'acting',
+                  )
+                }
+                className="mt-1.5 w-full min-h-[42px] rounded-xl border border-white/15 bg-[#07060B] px-3 text-xs font-semibold text-white"
+              >
+                <option value="lipsync">تحريك الشفايف (الأسرع)</option>
+                <option value="acting">
+                  تمثيل كامل (حركة جسم وإيد وتعبيرات — أبطأ)
+                </option>
+              </select>
+              {narratorAnimationMode === 'acting' && (
+                <p className="mt-1.5 text-[11px] leading-relaxed text-amber-300/90">
+                  الراوي هيمثّل بجسمه وإيده مع مزامنة الشفايف على الصوت.
+                  لو خدمة التمثيل مش مُعدّة أو وقفت، المشهد بيكمل بتحريك
+                  الشفايف وبيتعلّم بكده.
+                </p>
+              )}
+            </div>
           </div>
 
           <div className="mt-4 flex flex-wrap items-center justify-between gap-4 border-t border-white/10 pt-4">
@@ -1677,6 +1727,42 @@ export const FlowStudio: React.FC<FlowStudioProps> = ({
                         <option value="narrator">الراوي يتكلم (Face Lock)</option>
                         <option value="broll">مشهد مصوّر (B-Roll)</option>
                       </select>
+
+                      {scene.type === 'narrator' && (
+                        <span
+                          className={`rounded-lg border px-2 py-1 text-[11px] font-semibold ${
+                            narratorAnimationMode === 'acting'
+                              ? 'border-amber-500/40 bg-amber-500/10 text-amber-200'
+                              : 'border-white/10 bg-white/5 text-zinc-300'
+                          }`}
+                          title="وضع تحريك الراوي لهذا المشروع"
+                        >
+                          {narratorAnimationMode === 'acting'
+                            ? 'وضع الراوي: تمثيل كامل'
+                            : 'وضع الراوي: تحريك الشفايف'}
+                        </span>
+                      )}
+                      {scene.type === 'narrator' &&
+                        (scene.usedProvider?.includes(
+                          'acting-fallback-lipsync',
+                        ) ||
+                          scene.actingFallbackReason) && (
+                          <span
+                            className="rounded-lg border border-red-400/40 bg-red-500/10 px-2 py-1 text-[11px] font-semibold text-red-200"
+                            title={scene.actingFallbackReason || undefined}
+                          >
+                            اتعمل بتحريك الشفايف (التمثيل لم يكتمل)
+                            {scene.actingFallbackReason
+                              ? ` — ${scene.actingFallbackReason}`
+                              : ''}
+                          </span>
+                        )}
+                      {scene.type === 'narrator' &&
+                        scene.usedProvider?.includes('+acting-') && (
+                          <span className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2 py-1 text-[11px] font-semibold text-emerald-200">
+                            تمثيل كامل ✓
+                          </span>
+                        )}
 
                       <select
                         value={scene.voiceId}

@@ -165,6 +165,10 @@ export interface GeneratedScene {
   durationSec: number;
   status: 'pending' | 'rendering' | 'done' | 'failed';
   usedProvider?: string;
+  /** v1.2.17: when «التمثيل الكامل» was requested for the project but
+   *  this scene fell back to lip-sync, the short Arabic reason —
+   *  recorded visibly on the scene (editor badge + owner notification). */
+  actingFallbackReason?: string | null;
   /** v1.2.16 (B1 «صوت المشهد من تسجيلي»): encrypted-upload path of the
    *  owner's own recorded clip for THIS scene. When set, the pipeline
    *  uses the recording verbatim as the scene's speech — no TTS. */

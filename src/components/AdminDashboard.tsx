@@ -47,6 +47,11 @@ const SERVICE_KEY_FIELDS: { name: string; label: string; hint: string }[] = [
     label: 'رابط خدمة XTTS (استنساخ الصوت)',
     hint: 'اختياري — رابط مساحة XTTS-v2 على Hugging Face لاستنساخ صوت المستخدم مجاناً إن لم يوجد ElevenLabs',
   },
+  {
+    name: 'ACTING_API_URL',
+    label: 'رابط خدمة التمثيل الكامل (I2V)',
+    hint: 'اختياري — رابط مساحة تحويل صورة إلى فيديو (Image-to-Video مثل Wan I2V) على Hugging Face لوضع «التمثيل الكامل» للراوي (حركة جسم وإيد وتعبيرات وجه)',
+  },
 ];
 
 interface AdminDashboardProps {

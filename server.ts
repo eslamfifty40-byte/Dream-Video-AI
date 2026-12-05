@@ -67,6 +67,7 @@ import {
   convertAudioToSpeechWav,
   enqueueProjectRender,
   getRenderPreflightError,
+  getRenderPreflightWarnings,
   loadDecryptedUpload,
   saveEncryptedUpload,
   splitNarrationIntoSceneSegments,
@@ -950,7 +951,7 @@ app.get('/api/projects', authenticateMiddleware, (req: AuthenticatedRequest, res
     .prepare(
       `SELECT id, title, genre, target_duration_min, target_duration_sec, aspect_ratio, resolution, captions_enabled, music_enabled,
               story_text, narrator_image_path IS NOT NULL AS has_narrator_image, face_lock_json, scenes_json,
-              narration_audio_path IS NOT NULL AS has_narration, narration_segments_json,
+              narration_audio_path IS NOT NULL AS has_narration, narration_segments_json, narrator_animation_mode,
               status, progress, current_stage, last_completed_scene_index, output_video_path IS NOT NULL AS has_output_video,
               error_message, created_at, updated_at
        FROM projects WHERE owner_code_id = ? ORDER BY updated_at DESC`,
@@ -981,6 +982,10 @@ app.get('/api/projects', authenticateMiddleware, (req: AuthenticatedRequest, res
         // narration, and which scene indices have a matched segment.
         hasNarration: Boolean(r.has_narration),
         narrationSegmentScenes,
+        // v1.2.17: per-project narrator animation mode — anything that
+        // is not exactly 'acting' is the classic lip-sync mode.
+        narratorAnimationMode:
+          r.narrator_animation_mode === 'acting' ? 'acting' : 'lipsync',
         faceLock: r.face_lock_json ? JSON.parse(String(r.face_lock_json)) : null,
         scenes: JSON.parse(String(r.scenes_json || '[]')),
       };
@@ -1000,6 +1005,7 @@ app.post('/api/projects', authenticateMiddleware, (req: AuthenticatedRequest, re
     musicEnabled?: boolean;
     storyText?: string;
     scenes?: GeneratedScene[];
+    narratorAnimationMode?: string;
   };
 
   const id = `prj_${crypto.randomUUID()}`;
@@ -1013,8 +1019,8 @@ app.post('/api/projects', authenticateMiddleware, (req: AuthenticatedRequest, re
   db.prepare(
     `INSERT INTO projects (
       id, owner_code_id, title, genre, target_duration_min, target_duration_sec, aspect_ratio, resolution,
-      captions_enabled, music_enabled, story_text, scenes_json, status, progress, current_stage, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', 0, 'مسودة محفوظة تلقائياً', ?, ?)`,
+      captions_enabled, music_enabled, story_text, scenes_json, narrator_animation_mode, status, progress, current_stage, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', 0, 'مسودة محفوظة تلقائياً', ?, ?)`,
   ).run(
     id,
     ownerCodeId,
@@ -1028,6 +1034,7 @@ app.post('/api/projects', authenticateMiddleware, (req: AuthenticatedRequest, re
     body.musicEnabled !== false ? 1 : 0,
     body.storyText || '',
     JSON.stringify(body.scenes || []),
+    body.narratorAnimationMode === 'acting' ? 'acting' : 'lipsync',
     now,
     now,
   );
@@ -1048,6 +1055,7 @@ app.put('/api/projects/:id', authenticateMiddleware, (req: AuthenticatedRequest,
     musicEnabled?: boolean;
     storyText?: string;
     scenes?: GeneratedScene[];
+    narratorAnimationMode?: string;
   };
 
   const durationSec = parseTargetDurationSec(body);
@@ -1069,6 +1077,7 @@ app.put('/api/projects/:id', authenticateMiddleware, (req: AuthenticatedRequest,
          music_enabled = ?,
          story_text = COALESCE(?, story_text),
          scenes_json = COALESCE(?, scenes_json),
+         narrator_animation_mode = COALESCE(?, narrator_animation_mode),
          updated_at = ?
        WHERE id = ? AND owner_code_id = ?`,
     )
@@ -1083,6 +1092,11 @@ app.put('/api/projects/:id', authenticateMiddleware, (req: AuthenticatedRequest,
       body.musicEnabled !== false ? 1 : 0,
       body.storyText ?? null,
       body.scenes ? JSON.stringify(body.scenes) : null,
+      body.narratorAnimationMode === 'acting'
+        ? 'acting'
+        : body.narratorAnimationMode === 'lipsync'
+          ? 'lipsync'
+          : null,
       new Date().toISOString(),
       projectId,
       ownerCodeId,
@@ -1116,6 +1130,7 @@ app.post(
           narrator_image_path: string | null;
           face_lock_json: string | null;
           scenes_json: string;
+          narrator_animation_mode: string | null;
         }
       | undefined;
     if (!src) {
@@ -1128,8 +1143,8 @@ app.post(
       `INSERT INTO projects (
         id, owner_code_id, title, genre, target_duration_min, target_duration_sec, aspect_ratio, resolution,
         captions_enabled, music_enabled, story_text, narrator_image_path, face_lock_json, scenes_json,
-        status, progress, current_stage, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', 0, 'نسخة مكررة', ?, ?)`,
+        narrator_animation_mode, status, progress, current_stage, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', 0, 'نسخة مكررة', ?, ?)`,
     ).run(
       newId,
       ownerCodeId,
@@ -1145,6 +1160,7 @@ app.post(
       src.narrator_image_path,
       src.face_lock_json,
       src.scenes_json,
+      src.narrator_animation_mode === 'acting' ? 'acting' : 'lipsync',
       now,
       now,
     );
@@ -1532,13 +1548,14 @@ app.post(
 
     const project = db
       .prepare(
-        'SELECT id, scenes_json, narrator_image_path FROM projects WHERE id = ? AND owner_code_id = ?',
+        'SELECT id, scenes_json, narrator_image_path, narrator_animation_mode FROM projects WHERE id = ? AND owner_code_id = ?',
       )
       .get(projectId, principal.subjectId) as
       | {
           id: string;
           scenes_json: string;
           narrator_image_path: string | null;
+          narrator_animation_mode: string | null;
         }
       | undefined;
     if (!project) {
@@ -1549,16 +1566,22 @@ app.post(
     // Pre-flight (v1.1.3): a full render with a missing service key is
     // refused HERE with a clear Arabic error — never queued, never
     // charged, never degraded into a fake "successful" video.
+    // v1.2.17: preflight WARNINGS (acting mode without a configured
+    // acting service) never refuse — they ride along in the response
+    // so the UI can show them while the render proceeds with marked
+    // per-scene lip-sync fallbacks.
+    let warnings: string[] = [];
     if (typeof singleSceneIndex !== 'number') {
       const preflightError = getRenderPreflightError(project);
       if (preflightError) {
         res.status(400).json({ error: preflightError });
         return;
       }
+      warnings = getRenderPreflightWarnings(project);
     }
 
     enqueueProjectRender(projectId, principal.subjectId, singleSceneIndex);
-    res.json({ ok: true, message: 'بدأ التجهيز في الخلفية.' });
+    res.json({ ok: true, message: 'بدأ التجهيز في الخلفية.', warnings });
   },
 );
 

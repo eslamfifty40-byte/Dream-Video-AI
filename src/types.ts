@@ -51,6 +51,10 @@ export interface SceneItem {
   durationSec: number;
   status: 'pending' | 'rendering' | 'done' | 'failed';
   usedProvider?: string;
+  /** v1.2.17: Arabic reason when this narrator scene fell back from
+   *  «التمثيل الكامل» to lip-sync (null/absent when acting succeeded
+   *  or was never requested). */
+  actingFallbackReason?: string | null;
   /** v1.2.16 (B1): the owner's own recorded clip for this scene —
    *  a server-side encrypted path; its presence means the scene is
    *  narrated by the recording verbatim, not by TTS. */
@@ -84,6 +88,10 @@ export interface ProjectItem {
   musicEnabled: boolean;
   story_text: string;
   hasNarratorImage: boolean;
+  /** v1.2.17: narrator animation mode — 'lipsync' (classic photo +
+   *  lip-sync, default) or 'acting' («التمثيل الكامل»: image-to-video
+   *  performance with gestures/expressions + lip-sync pass). */
+  narratorAnimationMode: 'lipsync' | 'acting';
   /** v1.2.16 (B2 «تسجيلي أنا»): the project carries the owner's own
    *  full narration recording, silence-split across scenes. */
   hasNarration?: boolean;

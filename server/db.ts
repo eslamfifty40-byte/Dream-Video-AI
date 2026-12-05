@@ -231,6 +231,22 @@ db.exec(`
   }
 }
 
+// Migration (v1.2.17): «وضع التمثيل الكامل» — per-project narrator
+// animation mode. 'lipsync' = the classic photo + Wav2Lip/SadTalker
+// chain (default, and the value every existing project keeps);
+// 'acting' = image-to-video full acting performance (server/actingEngine.ts)
+// with the lip-sync pass on top, falling back per-scene when needed.
+{
+  const cols = db
+    .prepare('PRAGMA table_info(projects)')
+    .all() as Array<{ name: string }>;
+  if (!cols.some((c) => c.name === 'narrator_animation_mode')) {
+    db.exec(
+      "ALTER TABLE projects ADD COLUMN narrator_animation_mode TEXT NOT NULL DEFAULT 'lipsync'",
+    );
+  }
+}
+
 export function getAppSetting(key: string): string | null {
   const row = db
     .prepare('SELECT value FROM app_settings WHERE key = ?')

@@ -28,6 +28,15 @@ import {
 } from './db.ts';
 import { serviceKeyStatus } from './serviceKeys.ts';
 import { cloneEngineStatus } from './voiceClone.ts';
+import {
+  actingEngineConfigured,
+  actingTimeoutMs,
+  buildActingNegativePrompt,
+  buildActingPrompt,
+  extendClipPingPong,
+  generateActingClip,
+  type NarratorAnimationMode,
+} from './actingEngine.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -105,6 +114,32 @@ export function getRenderPreflightError(project: {
     }
   }
   return null;
+}
+
+/**
+ * Non-blocking pre-flight WARNINGS (v1.2.17). Unlike
+ * getRenderPreflightError these never refuse a render: «وضع التمثيل
+ * الكامل» without a configured acting service still renders — every
+ * narrator scene falls back to lip-sync and is VISIBLY marked as such
+ * (scene provider tag + a notification) — but the owner is told up
+ * front, in Arabic, that this will happen and why.
+ */
+export function getRenderPreflightWarnings(project: {
+  scenes_json: string;
+  narrator_animation_mode?: string | null;
+}): string[] {
+  if (project.narrator_animation_mode !== 'acting') return [];
+  let scenes: GeneratedScene[] = [];
+  try {
+    scenes = JSON.parse(project.scenes_json || '[]') as GeneratedScene[];
+  } catch {
+    scenes = [];
+  }
+  if (!scenes.some((s) => s.type === 'narrator')) return [];
+  if (actingEngineConfigured()) return [];
+  return [
+    'وضع «التمثيل الكامل» مفعّل في هذا المشروع لكن خدمة التمثيل غير مُعدّة (رابط ACTING_API_URL فارغ في لوحة المالك) — ستُنتج مشاهد الراوي بتحريك الشفايف وستُعلَّم بذلك في كل مشهد حتى تُدخل رابط الخدمة.',
+  ];
 }
 
 /** Strict final-file probe: real duration + whether an audio stream exists. */
@@ -814,18 +849,27 @@ async function hfWav2LipAnimate(params: {
   imageBuffer: Buffer;
   audioBuffer: Buffer;
   deadline: number;
+  /**
+   * v1.2.17: the "face" input may be a VIDEO (the acting clip) instead
+   * of a still photo — uploaded as narrator.mp4 so a Wav2Lip inference
+   * that accepts video faces can lip-sync the whole performance. The
+   * default (photo) behaviour is byte-for-byte the proven v1.2.6 path.
+   */
+  faceIsVideo?: boolean;
 }): Promise<Buffer | null> {
   const base = 'https://pragnakalp-wav2lip-zerogpu.hf.space';
   const remain = () => Math.max(1000, params.deadline - Date.now());
   const startedAt = Date.now();
+  const faceName = params.faceIsVideo ? 'narrator.mp4' : 'narrator.png';
+  const faceMime = params.faceIsVideo ? 'video/mp4' : 'image/png';
 
   const imgPath = await hfUploadFile(
     base,
     '',
     params.token,
     params.imageBuffer,
-    'narrator.png',
-    'image/png',
+    faceName,
+    faceMime,
     Math.min(20000, remain()),
   );
   if (!imgPath) return null;
@@ -860,7 +904,7 @@ async function hfWav2LipAnimate(params: {
     },
     body: JSON.stringify({
       data: [
-        fileData(imgPath, 'narrator.png', 'image/png'),
+        fileData(imgPath, faceName, faceMime),
         fileData(audioPath, 'speech.wav', 'audio/wav'),
       ],
       fn_index: 0,
@@ -1518,6 +1562,183 @@ export async function animateNarratorWithFreeHfSpaces(params: {
   return null;
 }
 
+/**
+ * «التمثيل الكامل» attempt for ONE narrator scene (v1.2.17):
+ * photo -> image-to-video acting clip (silent, gestures/expressions)
+ * -> ping-pong extension to the speech length -> the existing
+ * Wav2Lip pass over the acting clip with the scene's FINAL speech
+ * audio (whatever its source — TTS chunk, per-scene TTS, or the
+ * owner's own recording) -> normalize + Face ID Lock verification.
+ *
+ * NEVER throws: any failure returns { ok: false, reason } with a
+ * short Arabic reason, and the caller falls back to the classic
+ * lip-sync chain for THIS scene only and records the fallback
+ * visibly (provider tag + owner notification). Production must not
+ * die because an acting Space is down.
+ */
+async function tryActingNarratorClip(params: {
+  sceneIndex: number;
+  projectDir: string;
+  narratorBuffer: Buffer;
+  speechWavPath: string;
+  targetDur: number;
+  genre: string;
+  tone: GeneratedScene['tone'];
+  visualPrompt?: string;
+  aspectRatio: '9:16' | '16:9' | '1:1';
+  dims: { w: number; h: number };
+  sceneMp4Path: string;
+}): Promise<{ ok: true } | { ok: false; reason: string }> {
+  const tag = `acting_${params.sceneIndex}`;
+  const rawPath = path.join(params.projectDir, `${tag}_raw.mp4`);
+  const extendedPath = path.join(params.projectDir, `${tag}_extended.mp4`);
+  const lipPath = path.join(params.projectDir, `${tag}_lip.mp4`);
+  const candPath = path.join(params.projectDir, `${tag}_cand.mp4`);
+  const framePath = path.join(params.projectDir, `${tag}_frame.jpg`);
+  const cleanup = () => {
+    for (const p of [rawPath, extendedPath, lipPath, candPath, framePath]) {
+      try {
+        if (fs.existsSync(p)) fs.unlinkSync(p);
+      } catch {
+        // Ignore cleanup error
+      }
+    }
+  };
+  try {
+    if (!actingEngineConfigured()) {
+      return {
+        ok: false,
+        reason:
+          'خدمة التمثيل الكامل غير مُعدّة (رابط ACTING_API_URL فارغ في لوحة المالك)',
+      };
+    }
+    const hfToken = process.env.HF_TOKEN?.trim() || '';
+    const generated = await generateActingClip({
+      imageBuffer: params.narratorBuffer,
+      prompt: buildActingPrompt({
+        genre: params.genre,
+        tone: params.tone,
+        visualPrompt: params.visualPrompt,
+        aspectRatio: params.aspectRatio,
+      }),
+      negativePrompt: buildActingNegativePrompt(),
+      targetSec: Math.min(params.targetDur, 10),
+      token: hfToken,
+      deadline: Date.now() + actingTimeoutMs(),
+    });
+    fs.writeFileSync(rawPath, generated.videoBuffer);
+    const verifiedRaw = await acceptAnimatorBuffer(
+      generated.videoBuffer,
+      'acting i2v',
+    );
+    if (!verifiedRaw) {
+      return {
+        ok: false,
+        reason: 'نتيجة خدمة التمثيل ليست فيديو حقيقياً (رفضها فحص ffprobe)',
+      };
+    }
+    console.log(
+      `[animator] acting clip ok via ${generated.dialect}/${generated.endpoint} — extending to ${params.targetDur.toFixed(1)}s`,
+    );
+
+    await extendClipPingPong({
+      srcPath: rawPath,
+      targetSec: params.targetDur,
+      outPath: extendedPath,
+      width: params.dims.w,
+      height: params.dims.h,
+    });
+
+    // Lip-sync pass over the ACTING clip (not the photo): the mouth
+    // must match the scene's real narration audio.
+    const lip = await hfWav2LipAnimate({
+      token: hfToken,
+      imageBuffer: fs.readFileSync(extendedPath),
+      audioBuffer: fs.readFileSync(params.speechWavPath),
+      deadline: Date.now() + hfAnimatorTimeoutMs(),
+      faceIsVideo: true,
+    });
+    if (!lip) {
+      return {
+        ok: false,
+        reason: 'مزامنة الشفايف على مقطع التمثيل فشلت (خدمة Wav2Lip لم تُرجع نتيجة)',
+      };
+    }
+    const verifiedLip = await acceptAnimatorBuffer(lip, 'acting wav2lip');
+    if (!verifiedLip) {
+      return {
+        ok: false,
+        reason: 'نتيجة مزامنة الشفايف على مقطع التمثيل ليست فيديو حقيقياً',
+      };
+    }
+    fs.writeFileSync(lipPath, verifiedLip);
+
+    // Normalize dimensions/fps and mux the REAL speech audio — the
+    // same recipe the classic HF chain uses.
+    await execFileAsync('ffmpeg', [
+      '-y',
+      '-i',
+      lipPath,
+      '-i',
+      params.speechWavPath,
+      '-vf',
+      `scale=${params.dims.w}:${params.dims.h}:force_original_aspect_ratio=increase,crop=${params.dims.w}:${params.dims.h},fps=25,format=yuv420p`,
+      '-map',
+      '0:v',
+      '-map',
+      '1:a',
+      '-c:v',
+      'libx264',
+      '-preset',
+      'veryfast',
+      '-crf',
+      '23',
+      '-c:a',
+      'aac',
+      '-b:a',
+      '128k',
+      '-shortest',
+      candPath,
+    ]);
+
+    // Face ID Lock: the generated performance must still be the
+    // owner's photo subject — a drifted face is rejected, never shipped.
+    await execFileAsync('ffmpeg', [
+      '-y',
+      '-ss',
+      '1',
+      '-i',
+      candPath,
+      '-vframes',
+      '1',
+      framePath,
+    ]);
+    if (!fs.existsSync(framePath)) {
+      return { ok: false, reason: 'تعذر استخراج إطار للتحقق من وجه الراوي' };
+    }
+    const check = await verifyFaceIdentityConsistency(
+      params.narratorBuffer,
+      fs.readFileSync(framePath),
+    );
+    if (!check.matched) {
+      return {
+        ok: false,
+        reason: 'قفل الوجه رفض نتيجة التمثيل (ملامح الوجه تغيّرت عن صورة الراوي)',
+      };
+    }
+    fs.renameSync(candPath, params.sceneMp4Path);
+    return { ok: true };
+  } catch (err) {
+    const info = logProviderError('acting narrator engine', err);
+    return {
+      ok: false,
+      reason: `تعذر التمثيل الكامل: ${upstreamReasonShort(info)}`,
+    };
+  } finally {
+    cleanup();
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Chunked TTS (v1.2.15) — one consistent narrator voice across the video.
 //
@@ -1943,6 +2164,14 @@ export async function renderSingleSceneClip(params: {
   aspectRatio: '9:16' | '16:9' | '1:1';
   dims: { w: number; h: number };
   overlays: Awaited<ReturnType<typeof createMouthAndBlinkOverlays>> | null;
+  /** v1.2.17: per-project narrator animation mode ('lipsync' default). */
+  animationMode?: NarratorAnimationMode;
+  /**
+   * v1.2.17: called when «التمثيل الكامل» could not be used for this
+   * scene and the classic lip-sync chain took over — the job records
+   * the fallback visibly (the scene's provider tag is also marked).
+   */
+  onActingFallback?: (sceneIndex: number, reason: string) => void;
 }): Promise<{ sceneMp4Path: string; speechWavPath: string; actualDurationSec: number; provider: string }> {
   const speechWavPath = path.join(params.projectDir, `speech_${params.sceneIndex}.wav`);
   const sceneMp4Path = path.join(params.projectDir, `scene_${params.sceneIndex}.mp4`);
@@ -2006,6 +2235,38 @@ export async function renderSingleSceneClip(params: {
     // v1.1.5: sanitized reason of the most recent animator failure,
     // carried into the loud failure below so it is self-diagnosing.
     let lastAnimatorReason: string | undefined;
+
+    // v1.2.17 «وضع التمثيل الكامل»: when the project asks for full
+    // acting, try the image-to-video performance FIRST (gestures,
+    // expressions, body movement + lip-sync pass on top). Any failure
+    // falls back to the classic lip-sync chain below for THIS scene
+    // only — marked on the scene's provider tag and reported to the
+    // job so the owner sees exactly which scenes acted and which
+    // fell back, and why. The speech used is the scene's final
+    // speech_N.wav, whatever produced it (chunked TTS / per-scene
+    // TTS / the owner's own recording).
+    if (params.animationMode === 'acting' && params.narratorBuffer) {
+      const acting = await tryActingNarratorClip({
+        sceneIndex: params.sceneIndex,
+        projectDir: params.projectDir,
+        narratorBuffer: params.narratorBuffer,
+        speechWavPath,
+        targetDur,
+        genre: params.genre,
+        tone: params.scene.tone,
+        visualPrompt: params.scene.visualPrompt,
+        aspectRatio: params.aspectRatio,
+        dims: params.dims,
+        sceneMp4Path,
+      });
+      if (acting.ok) {
+        narratorAnimated = true;
+        usedProvider += '+acting-i2v+lipsync-face-verified';
+      } else {
+        usedProvider += '+acting-fallback-lipsync';
+        params.onActingFallback?.(params.sceneIndex, acting.reason);
+      }
+    }
 
     // Free-First Narrator Animator: public Hugging Face Spaces (SadTalker-API,
     // then SadTalker, then EchoMimic) using HF_TOKEN — real head/eye/lip motion at no cost,
@@ -2581,6 +2842,7 @@ async function executeRenderJob(
         face_lock_json: string | null;
         scenes_json: string;
         narration_segments_json: string | null;
+        narrator_animation_mode: string | null;
         last_completed_scene_index: number;
       }
     | undefined;
@@ -2598,6 +2860,24 @@ async function executeRenderJob(
   if (preflightError) {
     throw new Error(preflightError);
   }
+
+  // v1.2.17: the per-project narrator animation mode. 'acting' scenes
+  // try the full-acting engine first; preflight WARNINGS (e.g. acting
+  // chosen but the service is not configured) never block the render —
+  // they are surfaced to the owner as a notification, and every
+  // affected scene is marked when it falls back to lip-sync.
+  const animationMode: NarratorAnimationMode =
+    project.narrator_animation_mode === 'acting' ? 'acting' : 'lipsync';
+  const preflightWarnings = getRenderPreflightWarnings(project);
+  if (preflightWarnings.length > 0) {
+    createNotification(
+      ownerCodeId,
+      'تنبيه قبل إنتاج الفيديو',
+      preflightWarnings.join(' '),
+      'info',
+    );
+  }
+  const actingFallbackNotes: string[] = [];
   const targetTotalSec =
     project.target_duration_sec ?? project.target_duration_min * 60;
 
@@ -2709,6 +2989,21 @@ async function executeRenderJob(
           aspectRatio: project.aspect_ratio,
           dims,
           overlays,
+          animationMode,
+          onActingFallback: (sceneIndex, reason) => {
+            actingFallbackNotes.push(
+              `المشهد ${sceneIndex + 1} اتعمل بتحريك الشفايف بدل التمثيل الكامل — السبب: ${reason}`,
+            );
+            // Persist the mark on the scene itself too: scenes_json is
+            // written by persistProgress after every scene, so the
+            // fallback stays visible even if the lip-sync chain then
+            // fails this scene loudly.
+            scenes[sceneIndex].actingFallbackReason = reason;
+            if (!scenes[sceneIndex].usedProvider?.includes('acting-fallback-lipsync')) {
+              scenes[sceneIndex].usedProvider =
+                `${scenes[sceneIndex].usedProvider || ''}+acting-fallback-lipsync`;
+            }
+          },
         });
       } catch (err) {
         if (attempt >= MAX_AUTO_RETRIES || !isRetryableProviderError(err)) {
@@ -2869,6 +3164,14 @@ async function executeRenderJob(
         scenes[i].status = 'done';
         scenes[i].durationSec = Number(rendered.actualDurationSec.toFixed(2));
         scenes[i].usedProvider = rendered.provider;
+        // A re-render that now succeeds WITH acting clears the stale
+        // fallback mark from an earlier attempt.
+        if (
+          rendered.provider.includes('+acting-') &&
+          !rendered.provider.includes('acting-fallback')
+        ) {
+          scenes[i].actingFallbackReason = null;
+        }
       } catch (err) {
         if (!fatalError) fatalError = err;
       }
@@ -2881,6 +3184,19 @@ async function executeRenderJob(
       sceneWorker(),
     ),
   );
+  // v1.2.17: make acting fallbacks visible to the owner — which
+  // scenes were produced with lip-sync instead of full acting, and
+  // why. (Before the fatal-error throw: the note must survive even
+  // when the fallback chain itself then failed a scene loudly.)
+  if (actingFallbackNotes.length > 0) {
+    createNotification(
+      ownerCodeId,
+      'مشاهد اكتملت بتحريك الشفايف بدل التمثيل الكامل',
+      actingFallbackNotes.join('؛ '),
+      'info',
+    );
+  }
+
   if (fatalError) throw fatalError;
 
   // Final Assembly Stage: Concatenate + Background Music Ducking + Arabic RTL Captions
