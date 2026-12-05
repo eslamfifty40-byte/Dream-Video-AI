@@ -434,6 +434,213 @@ export const FlowStudio: React.FC<FlowStudioProps> = ({
     await loadVoices();
   };
 
+  // v1.2.16: retry creating the remote clone (after the owner adds the
+  // ElevenLabs key / XTTS URL in the admin panel).
+  const [activatingCloneId, setActivatingCloneId] = useState<string | null>(null);
+  const handleActivateClone = async (id: string) => {
+    setActivatingCloneId(id);
+    setStudioAlert(null);
+    try {
+      await apiFetch(`/api/voices/clone/${id}/activate`, { method: 'POST' });
+      await loadVoices();
+    } catch (err) {
+      setStudioAlert(
+        err instanceof Error ? err.message : 'تعذر تفعيل الاستنساخ الآن.',
+      );
+      await loadVoices();
+    } finally {
+      setActivatingCloneId(null);
+    }
+  };
+
+  // ---- «تسجيلي أنا» (v1.2.16): the owner's own recorded audio --------
+  // One small recorder shared by the per-scene clip control and the
+  // full-narration control; `audioRecTarget` says which one is live.
+  const [audioRecTarget, setAudioRecTarget] = useState<
+    { type: 'scene'; idx: number } | { type: 'narration' } | null
+  >(null);
+  const [audioRecSeconds, setAudioRecSeconds] = useState(0);
+  const [sceneAudioBusyIdx, setSceneAudioBusyIdx] = useState<number | null>(null);
+  const [narrationBusy, setNarrationBusy] = useState(false);
+  const [narrationResult, setNarrationResult] = useState<string | null>(null);
+  const audioRecorderRef = useRef<MediaRecorder | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
+  const audioStreamRef = useRef<MediaStream | null>(null);
+  const audioTimerRef = useRef<number | null>(null);
+  const audioDoneRef = useRef<((blob: Blob) => void) | null>(null);
+
+  const stopAudioRecording = useCallback(() => {
+    if (audioTimerRef.current) {
+      window.clearInterval(audioTimerRef.current);
+      audioTimerRef.current = null;
+    }
+    if (audioRecorderRef.current && audioRecorderRef.current.state !== 'inactive') {
+      audioRecorderRef.current.stop();
+    }
+    setAudioRecTarget(null);
+  }, []);
+
+  const startAudioRecording = async (
+    target: { type: 'scene'; idx: number } | { type: 'narration' },
+    onDone: (blob: Blob) => void,
+  ) => {
+    setStudioAlert(null);
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      audioStreamRef.current = stream;
+      const recorder = new MediaRecorder(stream);
+      audioChunksRef.current = [];
+      audioDoneRef.current = onDone;
+      recorder.ondataavailable = (ev) => {
+        if (ev.data.size > 0) audioChunksRef.current.push(ev.data);
+      };
+      recorder.onstop = () => {
+        const blob = new Blob(audioChunksRef.current, { type: 'audio/webm' });
+        stream.getTracks().forEach((t) => t.stop());
+        const done = audioDoneRef.current;
+        audioDoneRef.current = null;
+        if (done) done(blob);
+      };
+      audioRecorderRef.current = recorder;
+      recorder.start();
+      setAudioRecTarget(target);
+      setAudioRecSeconds(0);
+      audioTimerRef.current = window.setInterval(() => {
+        setAudioRecSeconds((s) => s + 1);
+      }, 1000);
+    } catch {
+      setStudioAlert('تعذر الوصول إلى الميكروفون. تأكد من السماح للمتصفح بالوصول للصوت.');
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      if (audioTimerRef.current) window.clearInterval(audioTimerRef.current);
+      audioStreamRef.current?.getTracks().forEach((t) => t.stop());
+    };
+  }, []);
+
+  const uploadSceneAudio = async (idx: number, blob: Blob, filename: string) => {
+    setSceneAudioBusyIdx(idx);
+    setStudioAlert(null);
+    try {
+      const pid = await ensureProjectExists();
+      // The scene must exist server-side before attaching audio to it.
+      await apiFetch(`/api/projects/${pid}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          title,
+          genre,
+          targetDurationSec: durationTotalSec,
+          aspectRatio,
+          resolution,
+          captionsEnabled,
+          musicEnabled,
+          storyText,
+          scenes,
+        }),
+      });
+      const form = new FormData();
+      form.append('audio', blob, filename);
+      const res = await apiFetch<{ scene: SceneItem }>(
+        `/api/projects/${pid}/scenes/${idx}/audio`,
+        { method: 'POST', body: form },
+      );
+      setScenes((prev) =>
+        prev.map((item, i) => (i === idx ? { ...item, ...res.scene } : item)),
+      );
+    } catch (err) {
+      setStudioAlert(
+        err instanceof Error ? err.message : 'تعذر حفظ تسجيل المشهد.',
+      );
+    } finally {
+      setSceneAudioBusyIdx(null);
+    }
+  };
+
+  const removeSceneAudio = async (idx: number) => {
+    if (!activeProjectId) return;
+    setSceneAudioBusyIdx(idx);
+    try {
+      const res = await apiFetch<{ scene: SceneItem }>(
+        `/api/projects/${activeProjectId}/scenes/${idx}/audio`,
+        { method: 'DELETE' },
+      );
+      setScenes((prev) =>
+        prev.map((item, i) => (i === idx ? { ...item, ...res.scene } : item)),
+      );
+    } catch (err) {
+      setStudioAlert(
+        err instanceof Error ? err.message : 'تعذر حذف تسجيل المشهد.',
+      );
+    } finally {
+      setSceneAudioBusyIdx(null);
+    }
+  };
+
+  const uploadNarration = async (blob: Blob, filename: string) => {
+    setNarrationBusy(true);
+    setNarrationResult(null);
+    setStudioAlert(null);
+    try {
+      const pid = await ensureProjectExists();
+      await apiFetch(`/api/projects/${pid}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          title,
+          genre,
+          targetDurationSec: durationTotalSec,
+          aspectRatio,
+          resolution,
+          captionsEnabled,
+          musicEnabled,
+          storyText,
+          scenes,
+        }),
+      });
+      const form = new FormData();
+      form.append('audio', blob, filename);
+      const res = await apiFetch<{
+        scenesCount: number;
+        segmentsDetected: number;
+        mappedSceneIndices: number[];
+      }>(`/api/projects/${pid}/narration`, { method: 'POST', body: form });
+      const covered = res.mappedSceneIndices.length;
+      setNarrationResult(
+        covered >= res.scenesCount
+          ? `تم تقسيم تسجيلك بنجاح: ${res.segmentsDetected} مقطع غطّت كل المشاهد (${res.scenesCount}). كل المشاهد هتتقال بصوتك.`
+          : `تم تقسيم تسجيلك إلى ${res.segmentsDetected} مقطع: اتغطّى ${covered} من ${res.scenesCount} مشهد بصوتك، وباقي المشاهد هتتقال بالصوت المختار لكل مشهد.`,
+      );
+      await onProjectsChange();
+    } catch (err) {
+      setStudioAlert(
+        err instanceof Error ? err.message : 'تعذر رفع تسجيل التعليق.',
+      );
+    } finally {
+      setNarrationBusy(false);
+    }
+  };
+
+  const removeNarration = async () => {
+    if (!activeProjectId) return;
+    setNarrationBusy(true);
+    try {
+      await apiFetch(`/api/projects/${activeProjectId}/narration`, {
+        method: 'DELETE',
+      });
+      setNarrationResult(null);
+      await onProjectsChange();
+    } catch (err) {
+      setStudioAlert(
+        err instanceof Error ? err.message : 'تعذر حذف تسجيل التعليق.',
+      );
+    } finally {
+      setNarrationBusy(false);
+    }
+  };
+
+  const activeProjectItem = projects.find((p) => p.id === activeProjectId);
+
   const handleGenerateScenesFromStory = async () => {
     if (!storyText.trim()) {
       setStudioAlert('اكتب القصة أو سجلها بالصوت أولاً.');
@@ -632,7 +839,13 @@ export const FlowStudio: React.FC<FlowStudioProps> = ({
 
   const allVoicesOptions = [
     ...builtinVoices.map((v) => ({ id: v.id, label: `${v.name} (${v.roleLabel})` })),
-    ...customVoices.map((v) => ({ id: v.id, label: `${v.name} (صوت مخصص)` })),
+    ...customVoices.map((v) => ({
+      id: v.id,
+      label:
+        v.kind === 'clone'
+          ? `${v.name} (صوتي المستنسخ)`
+          : `${v.name} (صوت مخصص)`,
+    })),
   ];
 
   return (
@@ -873,6 +1086,48 @@ export const FlowStudio: React.FC<FlowStudioProps> = ({
                       </button>
                     </div>
                   </div>
+                  {cv.kind === 'clone' && (
+                    <div
+                      className="mt-2 flex flex-wrap items-center gap-2"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      {cv.cloneStatus === 'ready' ? (
+                        <span className="rounded-lg border border-emerald-500/40 bg-emerald-600/15 px-2 py-1 text-[11px] font-bold text-emerald-200">
+                          صوتي المستنسخ — جاهز
+                          {cv.cloneProvider === 'elevenlabs'
+                            ? ' (ElevenLabs)'
+                            : cv.cloneProvider === 'xtts'
+                              ? ' (XTTS)'
+                              : ''}
+                        </span>
+                      ) : (
+                        <>
+                          <span className="rounded-lg border border-amber-500/40 bg-amber-600/15 px-2 py-1 text-[11px] font-bold text-amber-200">
+                            {cv.cloneStatus === 'not_configured'
+                              ? 'الاستنساخ بانتظار إعداد الخدمة من الأدمن'
+                              : cv.cloneStatus === 'error'
+                                ? 'تعذر إنشاء الاستنساخ'
+                                : 'الاستنساخ قيد الإعداد'}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={activatingCloneId === cv.id}
+                            onClick={() => void handleActivateClone(cv.id)}
+                            className="min-h-[30px] rounded-lg bg-amber-500 px-2.5 py-1 text-[11px] font-bold text-black hover:bg-amber-400 disabled:opacity-50"
+                          >
+                            {activatingCloneId === cv.id
+                              ? 'جاري التفعيل...'
+                              : 'تفعيل الاستنساخ'}
+                          </button>
+                        </>
+                      )}
+                      {cv.cloneStatus === 'error' && cv.cloneError && (
+                        <p className="w-full text-[11px] leading-relaxed text-red-300">
+                          {cv.cloneError}
+                        </p>
+                      )}
+                    </div>
+                  )}
                 </div>
               ))}
             </div>
@@ -1250,6 +1505,93 @@ export const FlowStudio: React.FC<FlowStudioProps> = ({
           </section>
         )}
 
+        {/* «تسجيلي أنا» — full narration in the owner's own voice (v1.2.16) */}
+        {scenes.length > 0 && (
+          <section className="rounded-2xl border border-amber-500/25 bg-[#100E18] p-5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="font-display text-sm font-bold text-white">
+                تسجيلي أنا — تعليق الفيديو كله بصوتك
+              </h3>
+              {activeProjectItem?.hasNarration && (
+                <span className="rounded-lg border border-emerald-500/40 bg-emerald-600/15 px-2 py-1 text-[11px] font-bold text-emerald-200">
+                  عندك تسجيل تعليق محفوظ — بيغطي{' '}
+                  {activeProjectItem.narrationSegmentScenes?.length ?? 0} من{' '}
+                  {scenes.length} مشهد
+                </span>
+              )}
+            </div>
+            <p className="text-xs leading-relaxed text-zinc-400">
+              سجّل القصة كاملة بصوتك أو ارفع التسجيل، وسيتم تقسيمه على المشاهد
+              تلقائياً حسب الوقفات بين كل مشهد والتالي (اترك وقفة واضحة ثانية
+              أو أكثر بين المشاهد). المشاهد التي لا يصلها مقطع من تسجيلك
+              تُروى بالصوت المختار لها كالمعتاد، ولكل مشهد على حدة يمكنك
+              إرفاق تسجيل خاص به من بطاقة المشهد نفسها.
+            </p>
+            {narrationResult && (
+              <div className="rounded-xl border border-emerald-500/40 bg-emerald-950/35 px-4 py-2.5 text-xs text-emerald-200">
+                {narrationResult}
+              </div>
+            )}
+            <div className="flex flex-wrap items-center gap-2">
+              <label className="flex min-h-[40px] cursor-pointer items-center gap-1.5 rounded-xl border border-amber-500/40 bg-amber-500/15 px-3.5 py-2 text-xs font-bold text-amber-200 hover:bg-amber-500/25">
+                <Upload className="h-3.5 w-3.5" />
+                {activeProjectItem?.hasNarration
+                  ? 'استبدال تسجيل التعليق'
+                  : 'رفع تسجيل التعليق الكامل'}
+                <input
+                  type="file"
+                  accept="audio/*,.mp3,.wav,.m4a,.webm,.ogg"
+                  className="hidden"
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    if (f) void uploadNarration(f, f.name);
+                    e.target.value = '';
+                  }}
+                />
+              </label>
+              {audioRecTarget?.type === 'narration' ? (
+                <button
+                  type="button"
+                  onClick={stopAudioRecording}
+                  className="flex min-h-[40px] items-center gap-1.5 rounded-xl border border-red-500/50 bg-red-950/30 px-3.5 py-2 text-xs font-bold text-red-200"
+                >
+                  <Square className="h-3.5 w-3.5 fill-red-400 text-red-400" />
+                  إيقاف التسجيل (
+                  <span className="font-mono-num">{audioRecSeconds}</span> ث)
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() =>
+                    void startAudioRecording({ type: 'narration' }, (blob) =>
+                      void uploadNarration(blob, 'narration.webm'),
+                    )
+                  }
+                  className="flex min-h-[40px] items-center gap-1.5 rounded-xl border border-white/15 bg-[#07060B] px-3.5 py-2 text-xs font-bold text-zinc-200 hover:bg-white/5"
+                >
+                  <Mic className="h-3.5 w-3.5" />
+                  تسجيل التعليق من الميكروفون
+                </button>
+              )}
+              {narrationBusy && (
+                <span className="text-xs text-amber-300">
+                  جاري رفع التسجيل وتقسيمه على المشاهد...
+                </span>
+              )}
+              {activeProjectItem?.hasNarration && !narrationBusy && (
+                <button
+                  type="button"
+                  onClick={() => void removeNarration()}
+                  className="flex min-h-[40px] items-center gap-1.5 rounded-xl border border-red-500/30 px-3 py-2 text-xs font-semibold text-red-300 hover:bg-red-500/10"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  حذف تسجيل التعليق
+                </button>
+              )}
+            </div>
+          </section>
+        )}
+
         {/* Flow-Style Interactive Scene Cards */}
         <section className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1456,6 +1798,93 @@ export const FlowStudio: React.FC<FlowStudioProps> = ({
                           className="w-full rounded-xl border border-white/10 bg-[#07060B] px-3 py-2 text-xs text-zinc-300 focus:border-purple-500 focus:outline-none"
                         />
                       )}
+
+                      {/* «صوت المشهد من تسجيلي» (v1.2.16 B1) */}
+                      <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                        {scene.customAudioPath ? (
+                          <>
+                            <span className="rounded-lg border border-emerald-500/40 bg-emerald-600/15 px-2 py-1 text-[11px] font-bold text-emerald-200">
+                              صوت المشهد من تسجيلي
+                              {scene.customAudioName
+                                ? ` — ${scene.customAudioName}`
+                                : ''}
+                            </span>
+                            <button
+                              type="button"
+                              disabled={sceneAudioBusyIdx === idx}
+                              onClick={() => void removeSceneAudio(idx)}
+                              className="flex min-h-[30px] items-center gap-1 rounded-lg border border-red-500/30 px-2 py-1 text-[11px] font-semibold text-red-300 hover:bg-red-500/10 disabled:opacity-50"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                              حذف التسجيل
+                            </button>
+                          </>
+                        ) : (
+                          <>
+                            <label className="flex min-h-[30px] cursor-pointer items-center gap-1 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2 py-1 text-[11px] font-semibold text-amber-200 hover:bg-amber-500/20">
+                              <Upload className="h-3 w-3" />
+                              صوت المشهد من تسجيلي
+                              <input
+                                type="file"
+                                accept="audio/*,.mp3,.wav,.m4a,.webm,.ogg"
+                                className="hidden"
+                                onChange={(e) => {
+                                  const f = e.target.files?.[0];
+                                  if (f) void uploadSceneAudio(idx, f, f.name);
+                                  e.target.value = '';
+                                }}
+                              />
+                            </label>
+                            {audioRecTarget?.type === 'scene' &&
+                            audioRecTarget.idx === idx ? (
+                              <button
+                                type="button"
+                                onClick={stopAudioRecording}
+                                className="flex min-h-[30px] items-center gap-1 rounded-lg border border-red-500/50 bg-red-950/30 px-2 py-1 text-[11px] font-bold text-red-200"
+                              >
+                                <Square className="h-3 w-3 fill-red-400 text-red-400" />
+                                إيقاف (
+                                <span className="font-mono-num">
+                                  {audioRecSeconds}
+                                </span>{' '}
+                                ث)
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void startAudioRecording(
+                                    { type: 'scene', idx },
+                                    (blob) =>
+                                      void uploadSceneAudio(
+                                        idx,
+                                        blob,
+                                        'scene_recording.webm',
+                                      ),
+                                  )
+                                }
+                                className="flex min-h-[30px] items-center gap-1 rounded-lg border border-white/15 bg-[#07060B] px-2 py-1 text-[11px] font-semibold text-zinc-300 hover:bg-white/5"
+                              >
+                                <Mic className="h-3 w-3" />
+                                تسجيل صوت المشهد
+                              </button>
+                            )}
+                            {sceneAudioBusyIdx === idx && (
+                              <span className="text-[11px] text-amber-300">
+                                جاري الحفظ...
+                              </span>
+                            )}
+                            {!scene.customAudioPath &&
+                              activeProjectItem?.narrationSegmentScenes?.includes(
+                                idx,
+                              ) && (
+                                <span className="text-[11px] text-zinc-400">
+                                  (هذا المشهد مشمول بمقطع من تسجيل التعليق الكامل)
+                                </span>
+                              )}
+                          </>
+                        )}
+                      </div>
                     </div>
 
                     <div className="md:col-span-4 flex flex-col justify-between gap-2">

@@ -24,6 +24,7 @@ import {
   getCustomVoiceDecryptedAudio,
   getToneDirective,
 } from './voices.ts';
+import { synthesizeClonedSpeechWav } from './voiceClone.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -164,6 +165,12 @@ export interface GeneratedScene {
   durationSec: number;
   status: 'pending' | 'rendering' | 'done' | 'failed';
   usedProvider?: string;
+  /** v1.2.16 (B1 «صوت المشهد من تسجيلي»): encrypted-upload path of the
+   *  owner's own recorded clip for THIS scene. When set, the pipeline
+   *  uses the recording verbatim as the scene's speech — no TTS. */
+  customAudioPath?: string | null;
+  /** Original file name of the per-scene recording (display only). */
+  customAudioName?: string | null;
 }
 
 export async function analyzeFaceLockProfile(
@@ -954,6 +961,18 @@ export async function synthesizeEgyptianSpeechWav(params: {
   if (!builtin && params.voiceId.startsWith('cv_')) {
     const custom = getCustomVoiceDecryptedAudio(params.voiceId, params.ownerCodeId);
     if (custom) {
+      // v1.2.16: a REAL clone voice («صوتي المستنسخ») is synthesized by
+      // the cloning engine ONLY. Any failure throws an honest Arabic
+      // error — a clone the user picked is never silently replaced by
+      // a library/profile voice or the local cadence placeholder.
+      if (custom.record.kind === 'clone') {
+        return synthesizeClonedSpeechWav({
+          voiceId: params.voiceId,
+          ownerCodeId: params.ownerCodeId,
+          text: params.text,
+          outputWavPath: params.outputWavPath,
+        });
+      }
       customProfile = custom.record.voiceProfile;
     }
   }

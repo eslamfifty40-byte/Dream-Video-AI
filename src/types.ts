@@ -31,6 +31,12 @@ export interface CustomVoice {
     timbreNotes: string;
   };
   createdAt: string;
+  /** v1.2.16: 'profile' = بصمة صوتية (تقريب بأصوات المكتبة);
+   *  'clone' = استنساخ صوتي حقيقي («صوتي المستنسخ»). */
+  kind?: 'profile' | 'clone';
+  cloneProvider?: string | null;
+  cloneStatus?: 'none' | 'pending' | 'ready' | 'error' | 'not_configured';
+  cloneError?: string | null;
 }
 
 export interface SceneItem {
@@ -45,6 +51,11 @@ export interface SceneItem {
   durationSec: number;
   status: 'pending' | 'rendering' | 'done' | 'failed';
   usedProvider?: string;
+  /** v1.2.16 (B1): the owner's own recorded clip for this scene —
+   *  a server-side encrypted path; its presence means the scene is
+   *  narrated by the recording verbatim, not by TTS. */
+  customAudioPath?: string | null;
+  customAudioName?: string | null;
 }
 
 export interface FaceLockProfile {
@@ -73,6 +84,11 @@ export interface ProjectItem {
   musicEnabled: boolean;
   story_text: string;
   hasNarratorImage: boolean;
+  /** v1.2.16 (B2 «تسجيلي أنا»): the project carries the owner's own
+   *  full narration recording, silence-split across scenes. */
+  hasNarration?: boolean;
+  /** Scene indices that received a matched narration segment. */
+  narrationSegmentScenes?: number[];
   faceLock: FaceLockProfile | null;
   scenes: SceneItem[];
   status: 'draft' | 'rendering' | 'completed' | 'failed';

@@ -190,6 +190,14 @@ export function getToneDirective(tone: string): {
   }
 }
 
+export type CustomVoiceKind = 'profile' | 'clone';
+export type CloneStatus =
+  | 'none'
+  | 'pending'
+  | 'ready'
+  | 'error'
+  | 'not_configured';
+
 export interface CustomVoiceRecord {
   id: string;
   ownerCodeId: string;
@@ -204,26 +212,36 @@ export interface CustomVoiceRecord {
     timbreNotes: string;
   };
   createdAt: string;
+  /** v1.2.16: 'profile' = legacy Gemini profile approximation;
+   *  'clone' = real voice cloning («صوتي المستنسخ»). */
+  kind: CustomVoiceKind;
+  /** Cloning provider that produced the clone: 'elevenlabs' | 'xtts'. */
+  cloneProvider: string | null;
+  /** Cached external voice id (ElevenLabs) — the clone is created once. */
+  cloneExternalId: string | null;
+  cloneStatus: CloneStatus;
+  /** Sanitized Arabic reason of the last clone failure, when any. */
+  cloneError: string | null;
 }
 
-export function listUserCustomVoices(ownerCodeId: string): CustomVoiceRecord[] {
-  const rows = db
-    .prepare(
-      `SELECT id, owner_code_id, name, category, mime_type, duration_sec, voice_profile_json, created_at
-       FROM custom_voices WHERE owner_code_id = ? ORDER BY created_at DESC`,
-    )
-    .all(ownerCodeId) as Array<{
-    id: string;
-    owner_code_id: string;
-    name: string;
-    category: string;
-    mime_type: string;
-    duration_sec: number;
-    voice_profile_json: string;
-    created_at: string;
-  }>;
+interface CustomVoiceRow {
+  id: string;
+  owner_code_id: string;
+  name: string;
+  category: string;
+  mime_type: string;
+  duration_sec: number;
+  voice_profile_json: string;
+  created_at: string;
+  kind: string | null;
+  clone_provider: string | null;
+  clone_external_id: string | null;
+  clone_status: string | null;
+  clone_error: string | null;
+}
 
-  return rows.map((r) => ({
+function rowToRecord(r: CustomVoiceRow): CustomVoiceRecord {
+  return {
     id: r.id,
     ownerCodeId: r.owner_code_id,
     name: r.name,
@@ -232,7 +250,75 @@ export function listUserCustomVoices(ownerCodeId: string): CustomVoiceRecord[] {
     durationSec: r.duration_sec,
     voiceProfile: JSON.parse(r.voice_profile_json),
     createdAt: r.created_at,
-  }));
+    kind: r.kind === 'clone' ? 'clone' : 'profile',
+    cloneProvider: r.clone_provider,
+    cloneExternalId: r.clone_external_id,
+    cloneStatus: (r.clone_status as CloneStatus) || 'none',
+    cloneError: r.clone_error,
+  };
+}
+
+const CUSTOM_VOICE_COLUMNS =
+  'id, owner_code_id, name, category, mime_type, duration_sec, voice_profile_json, created_at, kind, clone_provider, clone_external_id, clone_status, clone_error';
+
+export function listUserCustomVoices(ownerCodeId: string): CustomVoiceRecord[] {
+  const rows = db
+    .prepare(
+      `SELECT ${CUSTOM_VOICE_COLUMNS}
+       FROM custom_voices WHERE owner_code_id = ? ORDER BY created_at DESC`,
+    )
+    .all(ownerCodeId) as unknown as CustomVoiceRow[];
+
+  return rows.map(rowToRecord);
+}
+
+/** Metadata-only lookup (no audio decryption) — used by the clone engine. */
+export function getCustomVoiceRecord(
+  voiceId: string,
+  ownerCodeId: string,
+): CustomVoiceRecord | null {
+  const row = db
+    .prepare(
+      `SELECT ${CUSTOM_VOICE_COLUMNS} FROM custom_voices WHERE id = ? AND owner_code_id = ?`,
+    )
+    .get(voiceId, ownerCodeId) as unknown as CustomVoiceRow | undefined;
+  return row ? rowToRecord(row) : null;
+}
+
+/** Persist clone-engine state (provider, cached external id, status). */
+export function updateCustomVoiceClone(
+  voiceId: string,
+  ownerCodeId: string,
+  patch: {
+    cloneProvider?: string | null;
+    cloneExternalId?: string | null;
+    cloneStatus?: CloneStatus;
+    cloneError?: string | null;
+  },
+): void {
+  const sets: string[] = [];
+  const values: Array<string | null> = [];
+  if (patch.cloneProvider !== undefined) {
+    sets.push('clone_provider = ?');
+    values.push(patch.cloneProvider);
+  }
+  if (patch.cloneExternalId !== undefined) {
+    sets.push('clone_external_id = ?');
+    values.push(patch.cloneExternalId);
+  }
+  if (patch.cloneStatus !== undefined) {
+    sets.push('clone_status = ?');
+    values.push(patch.cloneStatus);
+  }
+  if (patch.cloneError !== undefined) {
+    sets.push('clone_error = ?');
+    values.push(patch.cloneError);
+  }
+  if (sets.length === 0) return;
+  values.push(voiceId, ownerCodeId);
+  db.prepare(
+    `UPDATE custom_voices SET ${sets.join(', ')} WHERE id = ? AND owner_code_id = ?`,
+  ).run(...values);
 }
 
 export function saveEncryptedCustomVoice(params: {
@@ -243,16 +329,22 @@ export function saveEncryptedCustomVoice(params: {
   mimeType: string;
   durationSec: number;
   voiceProfile: CustomVoiceRecord['voiceProfile'];
+  /** v1.2.16: 'profile' (default, legacy) or 'clone' (real cloning). */
+  kind?: CustomVoiceKind;
+  cloneStatus?: CloneStatus;
 }): CustomVoiceRecord {
   const id = `cv_${crypto.randomUUID()}`;
   const filePath = assertPathInside(VOICES_DIR, path.join(VOICES_DIR, `${id}.enc`));
   const encrypted = encryptBuffer(params.rawBuffer);
   fs.writeFileSync(filePath, encrypted);
 
+  const kind: CustomVoiceKind = params.kind === 'clone' ? 'clone' : 'profile';
+  const cloneStatus: CloneStatus =
+    params.cloneStatus ?? (kind === 'clone' ? 'pending' : 'none');
   const now = new Date().toISOString();
   db.prepare(
-    `INSERT INTO custom_voices (id, owner_code_id, name, category, encrypted_file_path, mime_type, duration_sec, voice_profile_json, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO custom_voices (id, owner_code_id, name, category, encrypted_file_path, mime_type, duration_sec, voice_profile_json, created_at, kind, clone_status)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     id,
     params.ownerCodeId,
@@ -263,6 +355,8 @@ export function saveEncryptedCustomVoice(params: {
     params.durationSec,
     JSON.stringify(params.voiceProfile),
     now,
+    kind,
+    cloneStatus,
   );
 
   return {
@@ -274,6 +368,11 @@ export function saveEncryptedCustomVoice(params: {
     durationSec: params.durationSec,
     voiceProfile: params.voiceProfile,
     createdAt: now,
+    kind,
+    cloneProvider: null,
+    cloneExternalId: null,
+    cloneStatus,
+    cloneError: null,
   };
 }
 
@@ -284,17 +383,7 @@ export function getCustomVoiceDecryptedAudio(
   const row = db
     .prepare('SELECT * FROM custom_voices WHERE id = ? AND owner_code_id = ?')
     .get(voiceId, ownerCodeId) as
-    | {
-        id: string;
-        owner_code_id: string;
-        name: string;
-        category: string;
-        encrypted_file_path: string;
-        mime_type: string;
-        duration_sec: number;
-        voice_profile_json: string;
-        created_at: string;
-      }
+    | (CustomVoiceRow & { encrypted_file_path: string })
     | undefined;
 
   if (!row) return null;
@@ -304,16 +393,7 @@ export function getCustomVoiceDecryptedAudio(
   return {
     buffer: decrypted,
     mimeType: row.mime_type,
-    record: {
-      id: row.id,
-      ownerCodeId: row.owner_code_id,
-      name: row.name,
-      category: row.category,
-      mimeType: row.mime_type,
-      durationSec: row.duration_sec,
-      voiceProfile: JSON.parse(row.voice_profile_json),
-      createdAt: row.created_at,
-    },
+    record: rowToRecord(row),
   };
 }
 

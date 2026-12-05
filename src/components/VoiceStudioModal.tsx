@@ -16,12 +16,18 @@ export const VoiceStudioModal: React.FC<VoiceStudioModalProps> = ({
 }) => {
   const [name, setName] = useState('');
   const [category, setCategory] = useState<'رجل' | 'ست' | 'طفل' | 'راوي' | 'رعب'>('راوي');
+  // v1.2.16: 'clone' = «صوتي المستنسخ» (real cloning of the owner's own
+  // voice); 'profile' = the legacy voiceprint approximation.
+  const [mode, setMode] = useState<'clone' | 'profile'>('clone');
   const [audioBlob, setAudioBlob] = useState<Blob | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [recording, setRecording] = useState(false);
   const [recordSeconds, setRecordSeconds] = useState(0);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const recordCapSec = mode === 'clone' ? 60 : 30;
 
   const recorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<Blob[]>([]);
@@ -72,9 +78,9 @@ export const VoiceStudioModal: React.FC<VoiceStudioModalProps> = ({
       setRecordSeconds(0);
       timerRef.current = window.setInterval(() => {
         setRecordSeconds((prev) => {
-          if (prev >= 29) {
+          if (prev >= recordCapSec - 1) {
             stopRecording();
-            return 30;
+            return recordCapSec;
           }
           return prev + 1;
         });
@@ -107,12 +113,38 @@ export const VoiceStudioModal: React.FC<VoiceStudioModalProps> = ({
     }
     setSaving(true);
     setError(null);
+    setNotice(null);
     try {
       const form = new FormData();
       form.append('name', name.trim());
       form.append('category', category);
       form.append('durationSec', String(Math.max(10, recordSeconds || 12)));
       form.append('audio', audioBlob, 'custom_voice.webm');
+
+      if (mode === 'clone') {
+        const res = await apiFetch<{
+          voice: CustomVoice;
+          cloneStatus?: string;
+          message?: string;
+        }>('/api/voices/clone', {
+          method: 'POST',
+          body: form,
+        });
+        onSaved(res.voice);
+        if (res.message) {
+          // Saved, but activation needs attention (e.g. the cloning
+          // service is not configured yet) — show the honest reason
+          // and keep the modal open so the owner actually reads it.
+          setNotice(res.message);
+          return;
+        }
+        setName('');
+        setAudioBlob(null);
+        if (previewUrl) URL.revokeObjectURL(previewUrl);
+        setPreviewUrl(null);
+        onClose();
+        return;
+      }
 
       const res = await apiFetch<{ voice: CustomVoice }>('/api/voices/custom', {
         method: 'POST',
@@ -136,7 +168,9 @@ export const VoiceStudioModal: React.FC<VoiceStudioModalProps> = ({
       <div className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-2xl border border-purple-500/30 bg-[#100E18] p-6 shadow-2xl">
         <div className="flex items-center justify-between gap-3 border-b border-white/10 pb-4">
           <h2 className="min-w-0 font-display text-lg font-bold text-white">
-            إضافة صوت جديد (استنساخ صوتي مشفّر)
+            {mode === 'clone'
+              ? 'صوتي المستنسخ — استنساخ صوتي حقيقي'
+              : 'إضافة بصمة صوتية (تقريب بأصوات المكتبة)'}
           </h2>
           <button
             type="button"
@@ -154,6 +188,46 @@ export const VoiceStudioModal: React.FC<VoiceStudioModalProps> = ({
               {error}
             </div>
           )}
+          {notice && (
+            <div className="rounded-xl border border-amber-500/40 bg-amber-950/40 px-4 py-2.5 text-xs text-amber-200">
+              {notice}
+            </div>
+          )}
+
+          <div>
+            <label className="block text-xs font-medium text-zinc-300">
+              نوع الصوت
+            </label>
+            <div className="mt-1.5 grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => setMode('clone')}
+                className={`min-h-[44px] rounded-xl border px-3 py-2 text-xs font-bold transition ${
+                  mode === 'clone'
+                    ? 'border-amber-500 bg-amber-500/15 text-amber-200'
+                    : 'border-white/15 bg-[#07060B] text-zinc-300 hover:bg-white/5'
+                }`}
+              >
+                صوتي المستنسخ (صوتي الحقيقي)
+              </button>
+              <button
+                type="button"
+                onClick={() => setMode('profile')}
+                className={`min-h-[44px] rounded-xl border px-3 py-2 text-xs font-bold transition ${
+                  mode === 'profile'
+                    ? 'border-purple-500 bg-purple-600/15 text-purple-200'
+                    : 'border-white/15 bg-[#07060B] text-zinc-300 hover:bg-white/5'
+                }`}
+              >
+                بصمة صوتية (تقريب)
+              </button>
+            </div>
+            <p className="mt-1.5 text-[11px] leading-relaxed text-zinc-400">
+              {mode === 'clone'
+                ? 'سجّل عينة من صوتك (من 30 إلى 60 ثانية) وسيحكي التطبيق بصوتك المستنسخ فعلاً. يحتاج مفتاح ElevenLabs أو خدمة XTTS مُعدّة من لوحة المالك.'
+                : 'تُحلَّل بصمة صوتك ويُقرَّب بأقرب صوت من المكتبة مع ضبط النبرة — لا يحتاج أي إعداد إضافي.'}
+            </p>
+          </div>
 
           <div className="grid gap-3 sm:grid-cols-2">
             <div>
@@ -213,7 +287,7 @@ export const VoiceStudioModal: React.FC<VoiceStudioModalProps> = ({
               >
                 <Square className="h-5 w-5 fill-red-400 text-red-400" />
                 <span className="font-mono-num text-xs font-bold">
-                  إيقاف التسجيل ({recordSeconds} / 30 ث)
+                  إيقاف التسجيل ({recordSeconds} / {recordCapSec} ث)
                 </span>
               </button>
             ) : (
@@ -224,7 +298,9 @@ export const VoiceStudioModal: React.FC<VoiceStudioModalProps> = ({
               >
                 <Mic className="h-5 w-5" />
                 <span className="text-xs font-semibold">
-                  تسجيل مباشر من الميكروفون (10–30 ث)
+                  {mode === 'clone'
+                    ? 'تسجيل مباشر من الميكروفون (30–60 ث)'
+                    : 'تسجيل مباشر من الميكروفون (10–30 ث)'}
                 </span>
               </button>
             )}
@@ -241,7 +317,9 @@ export const VoiceStudioModal: React.FC<VoiceStudioModalProps> = ({
           )}
 
           <p className="text-xs text-zinc-400">
-            يتم استنساخ بصمة الصوت وحفظه مشفّراً لحسابك فقط ولا يظهر لأي مستخدم آخر.
+            {mode === 'clone'
+              ? 'تُحفظ العينة مشفّرة لحسابك فقط، ويُنشأ الاستنساخ مرة واحدة على خدمة الاستنساخ المُعدّة ثم يُعاد استخدامه في كل فيديوهاتك.'
+              : 'يتم تحليل بصمة الصوت وحفظها مشفّرة لحسابك فقط ولا تظهر لأي مستخدم آخر.'}
           </p>
 
           <div className="flex flex-wrap items-center justify-end gap-3 pt-2">
@@ -257,7 +335,13 @@ export const VoiceStudioModal: React.FC<VoiceStudioModalProps> = ({
               disabled={saving}
               className="min-h-[44px] rounded-xl bg-gradient-to-l from-purple-600 to-fuchsia-600 px-5 py-2 text-sm font-bold text-white hover:from-purple-500 hover:to-fuchsia-500 disabled:opacity-50"
             >
-              {saving ? 'جاري التشفير والاستنساخ...' : 'حفظ الصوت في مكتبتي'}
+              {saving
+                ? mode === 'clone'
+                  ? 'جاري الحفظ وإنشاء الاستنساخ...'
+                  : 'جاري التشفير والتحليل...'
+                : mode === 'clone'
+                  ? 'حفظ وإنشاء صوتي المستنسخ'
+                  : 'حفظ الصوت في مكتبتي'}
             </button>
           </div>
         </form>

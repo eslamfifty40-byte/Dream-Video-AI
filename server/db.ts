@@ -6,8 +6,12 @@ export const DATA_DIR = path.resolve(process.cwd(), 'data');
 export const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
 export const VOICES_DIR = path.join(DATA_DIR, 'voices');
 export const RENDERS_DIR = path.join(DATA_DIR, 'renders');
+// v1.2.16: per-project narration segment WAVs split from the owner's own
+// full-length recording («تسجيلي أنا»). Derived data — the original
+// recording itself stays encrypted in UPLOADS_DIR.
+export const NARRATIONS_DIR = path.join(DATA_DIR, 'narrations');
 
-for (const dir of [DATA_DIR, UPLOADS_DIR, VOICES_DIR, RENDERS_DIR]) {
+for (const dir of [DATA_DIR, UPLOADS_DIR, VOICES_DIR, RENDERS_DIR, NARRATIONS_DIR]) {
   fs.mkdirSync(dir, { recursive: true });
 }
 
@@ -182,6 +186,48 @@ db.exec(`
     db.exec(
       'UPDATE projects SET target_duration_sec = target_duration_min * 60 WHERE target_duration_sec IS NULL',
     );
+  }
+}
+
+// Migration (v1.2.16): personal voices.
+// (A) custom_voices gains REAL voice-cloning fields next to the existing
+//     Gemini "profile" approximation: kind = 'profile' (legacy behaviour)
+//     or 'clone' («صوتي المستنسخ» — ElevenLabs IVC / HF XTTS), the
+//     provider that produced the clone, its cached external voice id
+//     (so the clone is created ONCE), and an honest status + last error.
+// (B) projects gains the owner's own full narration («تسجيلي أنا»):
+//     the encrypted original upload path + the JSON map of the silence-
+//     split segments per scene index.
+{
+  const voiceCols = db
+    .prepare('PRAGMA table_info(custom_voices)')
+    .all() as Array<{ name: string }>;
+  const hasVoiceCol = (n: string) => voiceCols.some((c) => c.name === n);
+  if (!hasVoiceCol('kind')) {
+    db.exec("ALTER TABLE custom_voices ADD COLUMN kind TEXT NOT NULL DEFAULT 'profile'");
+  }
+  if (!hasVoiceCol('clone_provider')) {
+    db.exec('ALTER TABLE custom_voices ADD COLUMN clone_provider TEXT');
+  }
+  if (!hasVoiceCol('clone_external_id')) {
+    db.exec('ALTER TABLE custom_voices ADD COLUMN clone_external_id TEXT');
+  }
+  if (!hasVoiceCol('clone_status')) {
+    db.exec("ALTER TABLE custom_voices ADD COLUMN clone_status TEXT NOT NULL DEFAULT 'none'");
+  }
+  if (!hasVoiceCol('clone_error')) {
+    db.exec('ALTER TABLE custom_voices ADD COLUMN clone_error TEXT');
+  }
+
+  const projCols = db
+    .prepare('PRAGMA table_info(projects)')
+    .all() as Array<{ name: string }>;
+  const hasProjCol = (n: string) => projCols.some((c) => c.name === n);
+  if (!hasProjCol('narration_audio_path')) {
+    db.exec('ALTER TABLE projects ADD COLUMN narration_audio_path TEXT');
+  }
+  if (!hasProjCol('narration_segments_json')) {
+    db.exec('ALTER TABLE projects ADD COLUMN narration_segments_json TEXT');
   }
 }
 

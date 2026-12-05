@@ -22,10 +22,12 @@ import {
   assertPathInside,
   createNotification,
   db,
+  NARRATIONS_DIR,
   RENDERS_DIR,
   UPLOADS_DIR,
 } from './db.ts';
 import { serviceKeyStatus } from './serviceKeys.ts';
+import { cloneEngineStatus } from './voiceClone.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -70,6 +72,22 @@ export function getRenderPreflightError(project: {
   const keys = serviceKeyStatus();
   if (!keys.GEMINI_API_KEY) {
     return 'مفتاح Gemini غير مُدخل — ادخله من لوحة المالك (الأدمن) قبل بدء إنتاج الفيديو.';
+  }
+
+  // v1.2.16: a scene narrated by the owner's CLONE voice («صوتي
+  // المستنسخ») can only render when a cloning engine is configured —
+  // refuse up front with the honest reason instead of failing mid-way.
+  const usedVoiceIds = [...new Set(scenes.map((s) => s.voiceId).filter(Boolean))];
+  const cloneVoiceIds = usedVoiceIds.filter((id) => id.startsWith('cv_'));
+  if (cloneVoiceIds.length > 0 && !cloneEngineStatus().any) {
+    for (const voiceId of cloneVoiceIds) {
+      const row = db
+        .prepare('SELECT kind FROM custom_voices WHERE id = ?')
+        .get(voiceId) as { kind: string } | undefined;
+      if (row?.kind === 'clone') {
+        return 'مشاهد تستخدم «صوتك المستنسخ» لكن خدمة الاستنساخ غير مُعدّة — ادخل مفتاح ElevenLabs أو رابط خدمة XTTS من لوحة المالك (الأدمن) ثم فعّل الاستنساخ من مكتبة الأصوات.';
+      }
+    }
   }
 
   const hasNarratorScenes = scenes.some((s) => s.type === 'narrator');
@@ -1672,6 +1690,141 @@ export async function splitChunkAudioBySilence(params: {
 }
 
 /**
+ * Convert any audio file to the pipeline speech format (24 kHz mono
+ * WAV) at `outputWavPath`. Used for the owner's own recordings.
+ */
+export async function convertAudioToSpeechWav(
+  inputPath: string,
+  outputWavPath: string,
+): Promise<void> {
+  await execFileAsync('ffmpeg', [
+    '-y',
+    '-i',
+    inputPath,
+    '-ac',
+    '1',
+    '-ar',
+    '24000',
+    outputWavPath,
+  ]);
+}
+
+export interface NarrationSegment {
+  sceneIndex: number;
+  path: string;
+  startSec: number;
+  endSec: number;
+  durationSec: number;
+}
+
+/**
+ * v1.2.16 (B2 «تسجيلي أنا»): split the owner's ONE full narration
+ * recording across the project's scenes, in order, using the same
+ * silence machinery as chunked TTS. The owner reads the whole story
+ * aloud with a clear pause between scenes; detected pauses become the
+ * scene boundaries:
+ *  - pauses == scenes-1  → exact split (chunkSpeechSegments rules).
+ *  - pauses  > scenes-1  → the LONGEST pauses win (inter-scene pauses
+ *    are longer than mid-sentence ones); the rest merge into segments.
+ *  - pauses  < scenes-1  → the first (pauses+1) scenes get segments;
+ *    the remaining scenes keep normal TTS. The caller reports the
+ *    detected-vs-expected counts honestly — nothing is faked.
+ * Segment WAVs are written under NARRATIONS_DIR/<projectId>/ and any
+ * previous split for the project is replaced.
+ */
+export async function splitNarrationIntoSceneSegments(params: {
+  narrationWavPath: string;
+  projectId: string;
+  sceneCount: number;
+}): Promise<{ segmentsDetected: number; segments: NarrationSegment[] }> {
+  const total = await probeMediaDurationSec(params.narrationWavPath);
+  if (!Number.isFinite(total) || total <= 0) {
+    throw new Error('تعذر قراءة مدة تسجيل التعليق — تأكد أن الملف صوتي صالح.');
+  }
+  const silences = await detectSilenceIntervals(params.narrationWavPath);
+  const internal = silences.filter(
+    (s) => s.startSec > 0.1 && s.endSec < total - 0.1,
+  );
+  const segmentsDetected = internal.length + 1;
+
+  let ranges: Array<{ startSec: number; endSec: number }> | null = null;
+  if (params.sceneCount <= 1) {
+    ranges = [{ startSec: 0, endSec: total }];
+  } else if (internal.length === params.sceneCount - 1) {
+    ranges = chunkSpeechSegments(total, silences, params.sceneCount);
+  } else if (internal.length > params.sceneCount - 1) {
+    const chosen = [...internal]
+      .sort((a, b) => b.durationSec - a.durationSec)
+      .slice(0, params.sceneCount - 1)
+      .sort((a, b) => a.startSec - b.startSec);
+    ranges = [];
+    let cursor = 0;
+    for (const s of chosen) {
+      ranges.push({ startSec: cursor, endSec: s.startSec });
+      cursor = s.endSec;
+    }
+    ranges.push({ startSec: cursor, endSec: total });
+    if (ranges.some((r) => r.endSec - r.startSec < 0.2)) ranges = null;
+  } else {
+    // Fewer pauses than scenes: map the segments that exist, in order.
+    ranges = [];
+    let cursor = 0;
+    for (const s of internal) {
+      ranges.push({ startSec: cursor, endSec: s.startSec });
+      cursor = s.endSec;
+    }
+    ranges.push({ startSec: cursor, endSec: total });
+  }
+  if (!ranges) {
+    throw new Error(
+      'تعذر تقسيم التسجيل على المشاهد — سجّل التعليق من جديد مع وقفة واضحة (ثانية أو أكثر) بين كل مشهد والتالي.',
+    );
+  }
+
+  const segDir = assertPathInside(
+    NARRATIONS_DIR,
+    path.join(NARRATIONS_DIR, params.projectId),
+  );
+  fs.rmSync(segDir, { recursive: true, force: true });
+  fs.mkdirSync(segDir, { recursive: true });
+
+  const segments: NarrationSegment[] = [];
+  const mapped = Math.min(ranges.length, params.sceneCount);
+  for (let i = 0; i < mapped; i++) {
+    const r = ranges[i];
+    const outPath = path.join(segDir, `seg_${i}.wav`);
+    await execFileAsync('ffmpeg', [
+      '-y',
+      '-i',
+      params.narrationWavPath,
+      '-ss',
+      r.startSec.toFixed(3),
+      '-to',
+      r.endSec.toFixed(3),
+      '-ac',
+      '1',
+      '-ar',
+      '24000',
+      outPath,
+    ]);
+    const dur = await probeMediaDurationSec(outPath);
+    if (!Number.isFinite(dur) || dur <= 0.15) {
+      throw new Error(
+        `تعذر استخراج مقطع المشهد ${i + 1} من التسجيل — أعد التسجيل بوقفات أوضح بين المشاهد.`,
+      );
+    }
+    segments.push({
+      sceneIndex: i,
+      path: outPath,
+      startSec: Number(r.startSec.toFixed(3)),
+      endSec: Number(r.endSec.toFixed(3)),
+      durationSec: Number(dur.toFixed(3)),
+    });
+  }
+  return { segmentsDetected, segments };
+}
+
+/**
  * Group pending scene indices into speech chunks: consecutive indices
  * with the same voiceId and tone, at most CHUNK_TTS_MAX_SCENES scenes
  * and CHUNK_TTS_MAX_CHARS characters per chunk (a single longer scene
@@ -2427,6 +2580,7 @@ async function executeRenderJob(
         narrator_image_path: string | null;
         face_lock_json: string | null;
         scenes_json: string;
+        narration_segments_json: string | null;
         last_completed_scene_index: number;
       }
     | undefined;
@@ -2590,16 +2744,77 @@ async function executeRenderJob(
     pendingScenes.push(i);
   }
 
+  // v1.2.16 user-speech pre-pass («تسجيلي أنا»): scenes the owner
+  // narrated HIMSELF never go to TTS. Per-scene recordings (B1,
+  // scene.customAudioPath) win over project-narration segments (B2).
+  // The owner's audio is converted to speech_N.wav and marked as
+  // prepared speech, so renderSingleSceneClip uses it verbatim.
+  // A recording that cannot be read fails the render LOUDLY — the
+  // owner's own voice is never silently swapped for a synthetic one.
+  const userSpeechScenes = new Set<number>();
+  {
+    let narrationSegments: NarrationSegment[] = [];
+    try {
+      narrationSegments = JSON.parse(
+        project.narration_segments_json || '[]',
+      ) as NarrationSegment[];
+    } catch {
+      narrationSegments = [];
+    }
+    const narrationByScene = new Map(
+      narrationSegments.map((s) => [s.sceneIndex, s.path]),
+    );
+    for (const i of pendingScenes) {
+      const scene = scenes[i];
+      const speechPath = path.join(projectDir, `speech_${i}.wav`);
+      if (scene.customAudioPath) {
+        try {
+          const raw = loadDecryptedUpload(scene.customAudioPath);
+          const tmpSrc = path.join(projectDir, `user_src_${i}.bin`);
+          fs.writeFileSync(tmpSrc, raw);
+          try {
+            await convertAudioToSpeechWav(tmpSrc, speechPath);
+          } finally {
+            try {
+              fs.unlinkSync(tmpSrc);
+            } catch {
+              // Ignore cleanup error
+            }
+          }
+        } catch {
+          throw new Error(
+            `تعذر استخدام تسجيلك الصوتي للمشهد ${i + 1} — أعد رفع التسجيل من محرر المشهد أو احذفه ليُقال بصوت المكتبة.`,
+          );
+        }
+        preparedSpeech.set(i, 'user-recording');
+        userSpeechScenes.add(i);
+      } else if (narrationByScene.has(i)) {
+        const segPath = narrationByScene.get(i)!;
+        try {
+          const safeSeg = assertPathInside(NARRATIONS_DIR, segPath);
+          await convertAudioToSpeechWav(safeSeg, speechPath);
+        } catch {
+          throw new Error(
+            `تعذر استخدام مقطع تعليقك المسجل للمشهد ${i + 1} — أعد رفع تسجيل التعليق الكامل للمشروع أو احذفه.`,
+          );
+        }
+        preparedSpeech.set(i, 'user-narration');
+        userSpeechScenes.add(i);
+      }
+    }
+  }
+
   // v1.2.15 chunked TTS pre-pass (full renders only): synthesize the
   // pending scenes' narration in large same-voice chunks so the voice
   // no longer drifts between scenes, and split each chunk back into
   // speech_N.wav files. Strictly best-effort — any scene not prepared
   // here falls back to per-scene synthesis in renderSingleSceneClip,
   // and a failure of the pre-pass itself never fails the render.
+  // v1.2.16: scenes with the owner's own recording are excluded.
   if (typeof singleSceneIndex !== 'number' && pendingScenes.length >= 2) {
     try {
       const prepared = await prepareChunkedSpeech({
-        pendingIndices: pendingScenes,
+        pendingIndices: pendingScenes.filter((i) => !userSpeechScenes.has(i)),
         scenes,
         projectDir,
         ownerCodeId,

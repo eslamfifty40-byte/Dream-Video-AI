@@ -129,5 +129,10 @@ export async function testServiceKey(
       });
     case 'WAV2LIP_API_URL':
       return null;
+    case 'XTTS_API_URL':
+      // A Gradio Space URL has no cheap auth probe either — saving it
+      // is accepted as-is and the first real clone synthesis reports
+      // any problem honestly.
+      return null;
   }
 }

@@ -13,6 +13,7 @@ import {
   type GeneratedScene,
   generateBRollVisualImage,
   generateFullLengthScenes,
+  probeMediaDurationSec,
   synthesizeEgyptianSpeechWav,
   transcribeEgyptianArabic,
 } from './server/aiEngine.ts';
@@ -32,7 +33,13 @@ import {
   setRefreshCookie,
   verifyCookieCsrf,
 } from './server/auth.ts';
-import { assertPathInside, db, RENDERS_DIR } from './server/db.ts';
+import {
+  assertPathInside,
+  db,
+  NARRATIONS_DIR,
+  RENDERS_DIR,
+  UPLOADS_DIR,
+} from './server/db.ts';
 import {
   clearKeyCheck,
   recordKeyCheck,
@@ -57,20 +64,24 @@ import {
 } from './server/publishing.ts';
 import { getJwtSecret } from './server/crypto.ts';
 import {
+  convertAudioToSpeechWav,
   enqueueProjectRender,
   getRenderPreflightError,
   loadDecryptedUpload,
   saveEncryptedUpload,
+  splitNarrationIntoSceneSegments,
 } from './server/videoPipeline.ts';
 import {
   BUILTIN_VOICES,
   deleteCustomVoice,
   getCustomVoiceDecryptedAudio,
+  getCustomVoiceRecord,
   listUserCustomVoices,
   renameCustomVoice,
   saveEncryptedCustomVoice,
   VOICE_TONES,
 } from './server/voices.ts';
+import { cloneEngineStatus, ensureCloneVoice } from './server/voiceClone.ts';
 
 const PORT = Number(process.env.PORT || 3000);
 
@@ -534,6 +545,9 @@ app.get('/api/voices', authenticateMiddleware, (req: AuthenticatedRequest, res) 
     builtinVoices: BUILTIN_VOICES,
     customVoices,
     tones: VOICE_TONES,
+    // v1.2.16: which real-cloning engines the owner has configured
+    // (booleans only) so the studio can label clone voices honestly.
+    cloneEngines: cloneEngineStatus(),
   });
 });
 
@@ -679,6 +693,146 @@ app.post(
   },
 );
 
+// ======================= REAL VOICE CLONING («صوتي المستنسخ», v1.2.16) =======================
+// The owner uploads/records ONE sample of his own voice; the profile is
+// stored encrypted like every custom voice, and the clone itself is
+// created once on the configured engine (ElevenLabs IVC, cached voice
+// id — or XTTS, which needs no remote creation). Activation is honest:
+// when no engine is configured the profile is saved with status
+// 'not_configured' and a clear Arabic message instead of a fake clone.
+
+app.post(
+  '/api/voices/clone',
+  authenticateMiddleware,
+  memoryUpload.single('audio'),
+  async (req: AuthenticatedRequest, res) => {
+    try {
+      const ownerCodeId = req.principal!.subjectId;
+      const { name, category, durationSec } = req.body as {
+        name?: string;
+        category?: string;
+        durationSec?: string;
+      };
+      if (!req.file) {
+        res.status(400).json({ error: 'ارفع عينة صوتية أو سجّل صوتك من الميكروفون أولاً.' });
+        return;
+      }
+      if (!name || !name.trim()) {
+        res.status(400).json({ error: 'اكتب اسماً للصوت المستنسخ قبل الحفظ.' });
+        return;
+      }
+
+      // Probe the real duration: a usable clone sample is 30–60s; the
+      // hard floor is 10s (shorter samples clone badly — say so).
+      let probedDuration = Number(durationSec || 0);
+      const probePath = path.join(
+        RENDERS_DIR,
+        `clone_probe_${crypto.randomUUID()}.bin`,
+      );
+      try {
+        fs.writeFileSync(probePath, req.file.buffer);
+        const d = await probeMediaDurationSec(probePath);
+        if (Number.isFinite(d) && d > 0) probedDuration = d;
+      } catch {
+        // Probe is best-effort; the client-reported duration stands.
+      } finally {
+        try {
+          fs.unlinkSync(probePath);
+        } catch {
+          // Ignore cleanup error
+        }
+      }
+      if (probedDuration > 0 && probedDuration < 10) {
+        res.status(400).json({
+          error: 'العينة قصيرة جداً للاستنساخ — سجّل من 30 إلى 60 ثانية بصوتك الطبيعي وحاول مرة أخرى.',
+        });
+        return;
+      }
+
+      const safeCategory = ['رجل', 'ست', 'طفل', 'راوي', 'رعب'].includes(
+        category || '',
+      )
+        ? category!
+        : 'راوي';
+
+      const saved = saveEncryptedCustomVoice({
+        ownerCodeId,
+        name: name.trim(),
+        category: safeCategory,
+        rawBuffer: req.file.buffer,
+        mimeType: req.file.mimetype || 'audio/wav',
+        durationSec: probedDuration > 0 ? probedDuration : 30,
+        voiceProfile: {
+          prebuiltVoice: 'Fenrir',
+          pitchFactor: 1.0,
+          styleDescription:
+            'الصوت الحقيقي للمستخدم نفسه — استنساخ صوتي من عينته الخاصة، لا يُستبدل بأي صوت مكتبة.',
+          timbreNotes: 'استنساخ صوتي حقيقي من عينة المستخدم (ElevenLabs / XTTS)',
+        },
+        kind: 'clone',
+      });
+
+      // Try to activate the clone right away; whatever happens, the
+      // profile + its honest status are what the client shows.
+      try {
+        const activated = await ensureCloneVoice(saved.id, ownerCodeId);
+        res.status(201).json({
+          voice: activated,
+          cloneStatus: activated.cloneStatus,
+          message:
+            activated.cloneStatus === 'ready'
+              ? 'تم إنشاء صوتك المستنسخ وهو جاهز للاستخدام.'
+              : undefined,
+        });
+      } catch (err) {
+        const record = getCustomVoiceRecord(saved.id, ownerCodeId) || saved;
+        res.status(201).json({
+          voice: record,
+          cloneStatus: record.cloneStatus,
+          message:
+            err instanceof Error
+              ? err.message
+              : 'تم حفظ العينة لكن تعذر تفعيل الاستنساخ الآن.',
+        });
+      }
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'تعذر حفظ الصوت المستنسخ.',
+      });
+    }
+  },
+);
+
+app.post(
+  '/api/voices/clone/:id/activate',
+  authenticateMiddleware,
+  async (req: AuthenticatedRequest, res) => {
+    const ownerCodeId = req.principal!.subjectId;
+    const voiceId = String(req.params.id);
+    const existing = getCustomVoiceRecord(voiceId, ownerCodeId);
+    if (!existing) {
+      res.status(404).json({ error: 'الصوت غير موجود.' });
+      return;
+    }
+    if (existing.kind !== 'clone') {
+      res.status(400).json({ error: 'هذا الصوت ليس صوتاً مستنسخاً.' });
+      return;
+    }
+    try {
+      const activated = await ensureCloneVoice(voiceId, ownerCodeId);
+      res.json({ voice: activated, cloneStatus: activated.cloneStatus });
+    } catch (err) {
+      const record = getCustomVoiceRecord(voiceId, ownerCodeId) || existing;
+      res.status(400).json({
+        error:
+          err instanceof Error ? err.message : 'تعذر تفعيل الاستنساخ الآن.',
+        voice: record,
+        cloneStatus: record.cloneStatus,
+      });
+    }
+  },
+);
+
 // ======================= AI HELPERS (DICTATION, FACE LOCK, SCRIPT, IMAGE) =======================
 
 app.post(
@@ -796,6 +950,7 @@ app.get('/api/projects', authenticateMiddleware, (req: AuthenticatedRequest, res
     .prepare(
       `SELECT id, title, genre, target_duration_min, target_duration_sec, aspect_ratio, resolution, captions_enabled, music_enabled,
               story_text, narrator_image_path IS NOT NULL AS has_narrator_image, face_lock_json, scenes_json,
+              narration_audio_path IS NOT NULL AS has_narration, narration_segments_json,
               status, progress, current_stage, last_completed_scene_index, output_video_path IS NOT NULL AS has_output_video,
               error_message, created_at, updated_at
        FROM projects WHERE owner_code_id = ? ORDER BY updated_at DESC`,
@@ -803,15 +958,33 @@ app.get('/api/projects', authenticateMiddleware, (req: AuthenticatedRequest, res
     .all(ownerCodeId) as Array<Record<string, unknown>>;
 
   res.json({
-    projects: rows.map((r) => ({
-      ...r,
-      captionsEnabled: Boolean(r.captions_enabled),
-      musicEnabled: Boolean(r.music_enabled),
-      hasNarratorImage: Boolean(r.has_narrator_image),
-      hasOutputVideo: Boolean(r.has_output_video),
-      faceLock: r.face_lock_json ? JSON.parse(String(r.face_lock_json)) : null,
-      scenes: JSON.parse(String(r.scenes_json || '[]')),
-    })),
+    projects: rows.map((r) => {
+      // narration_segments_json holds server file paths — never ship it;
+      // the client gets only the mapped scene indices.
+      const { narration_segments_json: _segmentsJson, ...rest } = r;
+      let narrationSegmentScenes: number[] = [];
+      try {
+        const segs = JSON.parse(String(r.narration_segments_json || '[]')) as Array<{
+          sceneIndex: number;
+        }>;
+        narrationSegmentScenes = segs.map((s) => s.sceneIndex);
+      } catch {
+        narrationSegmentScenes = [];
+      }
+      return {
+        ...rest,
+        captionsEnabled: Boolean(r.captions_enabled),
+        musicEnabled: Boolean(r.music_enabled),
+        hasNarratorImage: Boolean(r.has_narrator_image),
+        hasOutputVideo: Boolean(r.has_output_video),
+        // v1.2.16 «تسجيلي أنا»: does the project carry the owner's own
+        // narration, and which scene indices have a matched segment.
+        hasNarration: Boolean(r.has_narration),
+        narrationSegmentScenes,
+        faceLock: r.face_lock_json ? JSON.parse(String(r.face_lock_json)) : null,
+        scenes: JSON.parse(String(r.scenes_json || '[]')),
+      };
+    }),
   });
 });
 
@@ -1070,6 +1243,267 @@ app.get(
     const imgBuf = loadDecryptedUpload(row.narrator_image_path);
     res.setHeader('Content-Type', 'image/jpeg');
     res.send(imgBuf);
+  },
+);
+
+// ======================= «تسجيلي أنا» — OWNER'S OWN RECORDINGS (v1.2.16) =======================
+// B1: a per-scene recorded clip replaces TTS for that scene verbatim.
+// B2: one full narration recording is silence-split across the scenes;
+//     scenes without a matched segment keep their normal TTS voice.
+// Both store the original encrypted (same vault as every upload) and
+// report exactly what was matched — never a silent substitution.
+
+function loadProjectScenes(
+  projectId: string,
+  ownerCodeId: string,
+): { scenes: GeneratedScene[] } | null {
+  const row = db
+    .prepare('SELECT scenes_json FROM projects WHERE id = ? AND owner_code_id = ?')
+    .get(projectId, ownerCodeId) as { scenes_json: string } | undefined;
+  if (!row) return null;
+  try {
+    return { scenes: JSON.parse(row.scenes_json || '[]') as GeneratedScene[] };
+  } catch {
+    return { scenes: [] };
+  }
+}
+
+function saveProjectScenes(
+  projectId: string,
+  ownerCodeId: string,
+  scenes: GeneratedScene[],
+): void {
+  db.prepare(
+    'UPDATE projects SET scenes_json = ?, updated_at = ? WHERE id = ? AND owner_code_id = ?',
+  ).run(JSON.stringify(scenes), new Date().toISOString(), projectId, ownerCodeId);
+}
+
+function deleteEncryptedUploadQuiet(encPath: string | null | undefined): void {
+  if (!encPath) return;
+  try {
+    const safe = assertPathInside(UPLOADS_DIR, encPath);
+    if (fs.existsSync(safe)) fs.unlinkSync(safe);
+  } catch {
+    // Best effort only.
+  }
+}
+
+app.post(
+  '/api/projects/:id/scenes/:sceneIndex/audio',
+  authenticateMiddleware,
+  memoryUpload.single('audio'),
+  async (req: AuthenticatedRequest, res) => {
+    try {
+      const ownerCodeId = req.principal!.subjectId;
+      const projectId = String(req.params.id);
+      const sceneIndex = Number(req.params.sceneIndex);
+      if (!req.file) {
+        res.status(400).json({ error: 'ارفع ملفاً صوتياً أو سجّل صوت المشهد أولاً.' });
+        return;
+      }
+      const loaded = loadProjectScenes(projectId, ownerCodeId);
+      if (!loaded) {
+        res.status(404).json({ error: 'المشروع غير موجود.' });
+        return;
+      }
+      if (
+        !Number.isInteger(sceneIndex) ||
+        sceneIndex < 0 ||
+        sceneIndex >= loaded.scenes.length
+      ) {
+        res.status(400).json({ error: 'رقم المشهد غير صحيح.' });
+        return;
+      }
+
+      let durationSec = 0;
+      const probePath = path.join(
+        RENDERS_DIR,
+        `scene_audio_probe_${crypto.randomUUID()}.bin`,
+      );
+      try {
+        fs.writeFileSync(probePath, req.file.buffer);
+        const d = await probeMediaDurationSec(probePath);
+        if (Number.isFinite(d) && d > 0) durationSec = d;
+      } catch {
+        // Probe is best-effort.
+      } finally {
+        try {
+          fs.unlinkSync(probePath);
+        } catch {
+          // Ignore cleanup error
+        }
+      }
+      if (durationSec <= 0) {
+        res.status(400).json({ error: 'تعذر قراءة الملف الصوتي — جرّب ملفاً آخر (MP3 / WAV / M4A / WebM).' });
+        return;
+      }
+
+      const scenes = loaded.scenes;
+      deleteEncryptedUploadQuiet(scenes[sceneIndex].customAudioPath);
+      const encPath = saveEncryptedUpload(ownerCodeId, req.file.buffer, 'aud');
+      scenes[sceneIndex] = {
+        ...scenes[sceneIndex],
+        customAudioPath: encPath,
+        customAudioName: req.file.originalname || 'تسجيل المشهد',
+      };
+      saveProjectScenes(projectId, ownerCodeId, scenes);
+      res.json({
+        ok: true,
+        sceneIndex,
+        durationSec: Number(durationSec.toFixed(2)),
+        scene: scenes[sceneIndex],
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'تعذر حفظ تسجيل المشهد.',
+      });
+    }
+  },
+);
+
+app.delete(
+  '/api/projects/:id/scenes/:sceneIndex/audio',
+  authenticateMiddleware,
+  (req: AuthenticatedRequest, res) => {
+    const ownerCodeId = req.principal!.subjectId;
+    const projectId = String(req.params.id);
+    const sceneIndex = Number(req.params.sceneIndex);
+    const loaded = loadProjectScenes(projectId, ownerCodeId);
+    if (!loaded) {
+      res.status(404).json({ error: 'المشروع غير موجود.' });
+      return;
+    }
+    if (
+      !Number.isInteger(sceneIndex) ||
+      sceneIndex < 0 ||
+      sceneIndex >= loaded.scenes.length
+    ) {
+      res.status(400).json({ error: 'رقم المشهد غير صحيح.' });
+      return;
+    }
+    const scenes = loaded.scenes;
+    deleteEncryptedUploadQuiet(scenes[sceneIndex].customAudioPath);
+    scenes[sceneIndex] = {
+      ...scenes[sceneIndex],
+      customAudioPath: null,
+      customAudioName: null,
+    };
+    saveProjectScenes(projectId, ownerCodeId, scenes);
+    res.json({ ok: true, sceneIndex, scene: scenes[sceneIndex] });
+  },
+);
+
+app.post(
+  '/api/projects/:id/narration',
+  authenticateMiddleware,
+  memoryUpload.single('audio'),
+  async (req: AuthenticatedRequest, res) => {
+    const ownerCodeId = req.principal!.subjectId;
+    const projectId = String(req.params.id);
+    if (!req.file) {
+      res.status(400).json({ error: 'ارفع تسجيل التعليق الكامل أو سجّله أولاً.' });
+      return;
+    }
+    const loaded = loadProjectScenes(projectId, ownerCodeId);
+    if (!loaded) {
+      res.status(404).json({ error: 'المشروع غير موجود.' });
+      return;
+    }
+    if (loaded.scenes.length === 0) {
+      res.status(400).json({ error: 'جهّز مشاهد المشروع أولاً ثم ارفع تسجيل التعليق ليتم تقسيمه عليها.' });
+      return;
+    }
+
+    const tmpSrc = path.join(
+      NARRATIONS_DIR,
+      `upload_${crypto.randomUUID()}.bin`,
+    );
+    const tmpWav = `${tmpSrc}.wav`;
+    try {
+      fs.writeFileSync(tmpSrc, req.file.buffer);
+      await convertAudioToSpeechWav(tmpSrc, tmpWav);
+      const split = await splitNarrationIntoSceneSegments({
+        narrationWavPath: tmpWav,
+        projectId,
+        sceneCount: loaded.scenes.length,
+      });
+
+      // Only persist the original once the split actually worked.
+      const prev = db
+        .prepare(
+          'SELECT narration_audio_path FROM projects WHERE id = ? AND owner_code_id = ?',
+        )
+        .get(projectId, ownerCodeId) as
+        | { narration_audio_path: string | null }
+        | undefined;
+      deleteEncryptedUploadQuiet(prev?.narration_audio_path);
+      const encPath = saveEncryptedUpload(ownerCodeId, req.file.buffer, 'aud');
+      db.prepare(
+        'UPDATE projects SET narration_audio_path = ?, narration_segments_json = ?, updated_at = ? WHERE id = ? AND owner_code_id = ?',
+      ).run(
+        encPath,
+        JSON.stringify(split.segments),
+        new Date().toISOString(),
+        projectId,
+        ownerCodeId,
+      );
+
+      res.json({
+        ok: true,
+        scenesCount: loaded.scenes.length,
+        segmentsDetected: split.segmentsDetected,
+        mappedSceneIndices: split.segments.map((s) => s.sceneIndex),
+        segments: split.segments.map((s) => ({
+          sceneIndex: s.sceneIndex,
+          startSec: s.startSec,
+          endSec: s.endSec,
+          durationSec: s.durationSec,
+        })),
+      });
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error ? err.message : 'تعذر تقسيم تسجيل التعليق على المشاهد.',
+      });
+    } finally {
+      for (const p of [tmpSrc, tmpWav]) {
+        try {
+          fs.unlinkSync(p);
+        } catch {
+          // Ignore cleanup error
+        }
+      }
+    }
+  },
+);
+
+app.delete(
+  '/api/projects/:id/narration',
+  authenticateMiddleware,
+  (req: AuthenticatedRequest, res) => {
+    const ownerCodeId = req.principal!.subjectId;
+    const projectId = String(req.params.id);
+    const row = db
+      .prepare(
+        'SELECT narration_audio_path FROM projects WHERE id = ? AND owner_code_id = ?',
+      )
+      .get(projectId, ownerCodeId) as
+      | { narration_audio_path: string | null }
+      | undefined;
+    if (!row) {
+      res.status(404).json({ error: 'المشروع غير موجود.' });
+      return;
+    }
+    deleteEncryptedUploadQuiet(row.narration_audio_path);
+    const segDir = assertPathInside(
+      NARRATIONS_DIR,
+      path.join(NARRATIONS_DIR, projectId),
+    );
+    fs.rmSync(segDir, { recursive: true, force: true });
+    db.prepare(
+      'UPDATE projects SET narration_audio_path = NULL, narration_segments_json = NULL, updated_at = ? WHERE id = ? AND owner_code_id = ?',
+    ).run(new Date().toISOString(), projectId, ownerCodeId);
+    res.json({ ok: true });
   },
 );
 

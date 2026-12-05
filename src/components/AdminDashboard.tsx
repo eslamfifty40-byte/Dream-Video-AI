@@ -42,6 +42,11 @@ const SERVICE_KEY_FIELDS: { name: string; label: string; hint: string }[] = [
     label: 'رابط Wav2Lip',
     hint: 'اختياري — خادم مزامنة شفاه خارجي إن وجد',
   },
+  {
+    name: 'XTTS_API_URL',
+    label: 'رابط خدمة XTTS (استنساخ الصوت)',
+    hint: 'اختياري — رابط مساحة XTTS-v2 على Hugging Face لاستنساخ صوت المستخدم مجاناً إن لم يوجد ElevenLabs',
+  },
 ];
 
 interface AdminDashboardProps {
